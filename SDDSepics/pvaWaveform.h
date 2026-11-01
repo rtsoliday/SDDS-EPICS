@@ -51,28 +51,28 @@ static inline long commonWaveformTypePVA(const epics::pvData::ScalarType *types,
     case epics::pvData::pvBoolean:
       break;
     case epics::pvData::pvByte:
-      signedBits = std::max(signedBits, 8);
+      signedBits = (std::max)(signedBits, 8);
       break;
     case epics::pvData::pvUByte:
-      unsignedBits = std::max(unsignedBits, 8);
+      unsignedBits = (std::max)(unsignedBits, 8);
       break;
     case epics::pvData::pvShort:
-      signedBits = std::max(signedBits, 16);
+      signedBits = (std::max)(signedBits, 16);
       break;
     case epics::pvData::pvUShort:
-      unsignedBits = std::max(unsignedBits, 16);
+      unsignedBits = (std::max)(unsignedBits, 16);
       break;
     case epics::pvData::pvInt:
-      signedBits = std::max(signedBits, 32);
+      signedBits = (std::max)(signedBits, 32);
       break;
     case epics::pvData::pvUInt:
-      unsignedBits = std::max(unsignedBits, 32);
+      unsignedBits = (std::max)(unsignedBits, 32);
       break;
     case epics::pvData::pvLong:
-      signedBits = std::max(signedBits, 64);
+      signedBits = (std::max)(signedBits, 64);
       break;
     case epics::pvData::pvULong:
-      unsignedBits = std::max(unsignedBits, 64);
+      unsignedBits = (std::max)(unsignedBits, 64);
       break;
     case epics::pvData::pvFloat:
       floating = true;
@@ -90,10 +90,10 @@ static inline long commonWaveformTypePVA(const epics::pvData::ScalarType *types,
   if (string)
     return numeric ? 0 : SDDS_STRING;
   if (floating)
-    return doublePrecision || std::max(signedBits, unsignedBits) > 16 ? SDDS_DOUBLE : SDDS_FLOAT;
+    return doublePrecision || (std::max)(signedBits, unsignedBits) > 16 ? SDDS_DOUBLE : SDDS_FLOAT;
   /* A signed column needs the next width above the widest unsigned input. */
   bool isSigned = signedBits > 0;
-  int bits = isSigned ? std::max(signedBits, unsignedBits ? 2 * unsignedBits : 0) : unsignedBits;
+  int bits = isSigned ? (std::max)(signedBits, unsignedBits ? 2 * unsignedBits : 0) : unsignedBits;
   switch (bits) {
   case 0:
     return SDDS_USHORT; /* booleans only */
