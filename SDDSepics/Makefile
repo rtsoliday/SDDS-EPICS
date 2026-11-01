@@ -150,6 +150,12 @@ BUILD_OBJECTS += $(addprefix $(OBJ_DIR)/,$(addsuffix .$(OBJEXT),$(LEGACY_TEST_PR
 LEGACY_CORR_TARGETS = $(addprefix $(OBJ_DIR)/,$(addsuffix $(EXEEXT),srinitcorrvector srinitvector))
 BUILD_OBJECTS += $(OBJ_DIR)/SDDSsrcorr.$(OBJEXT)
 
+# Unit checks for sddswget's PVA conversions. softIocPVA cannot serve every
+# pvData array type, so the program builds the arrays itself. It is not installed.
+UNIT_TEST_PROD = pvaWaveformTest
+UNIT_TEST_TARGETS = $(addprefix $(OBJ_DIR)/,$(addsuffix $(EXEEXT),$(UNIT_TEST_PROD)))
+BUILD_OBJECTS += $(addprefix $(OBJ_DIR)/,$(addsuffix .$(OBJEXT),$(UNIT_TEST_PROD)))
+
 include ../Makefile.build
 
 $(OBJ_DIR)/sddssynchlog$(EXEEXT): $(sddssynchlog_OBJS) $(PROD_DEPS)
@@ -264,7 +270,10 @@ $(OBJ_DIR)/sddsSoftIOC$(EXEEXT): $(sddsSoftIOC_OBJS) $(PROD_DEPS)
 sddsSoftIOC: $(OBJ_DIR) $(BIN_DIR) $(OBJ_DIR)/sddsSoftIOC$(EXEEXT)
 	$(MAKE) install-programs INSTALL_PROGRAMS="$(OBJ_DIR)/sddsSoftIOC$(EXEEXT)"
 
-TEST_PROD_TARGETS = $(FULLPROD) $(LEGACY_TEST_TARGETS)
+TEST_PROD_TARGETS = $(FULLPROD) $(LEGACY_TEST_TARGETS) $(UNIT_TEST_TARGETS)
+
+$(UNIT_TEST_TARGETS): %$(EXEEXT): %.$(OBJEXT) $(PROD_DEPS)
+	$(LINKEXE) $(OUTPUTEXE) $< $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)
 
 $(LEGACY_TEST_TARGETS): %$(EXEEXT): %.$(OBJEXT) $(OBJ_DIR)/SDDSepics.$(OBJEXT) $(PROD_DEPS)
 	$(LINKEXE) $(OUTPUTEXE) $< $(OBJ_DIR)/SDDSepics.$(OBJEXT) $(LEGACY_EXTRA_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)

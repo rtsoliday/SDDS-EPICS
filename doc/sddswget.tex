@@ -3,6 +3,14 @@
 \item \textbf{description:}
   \verb+sddswget+ reads waveform process variables and writes the values to a binary SDDS file.  Waveform PV names may come from an SDDS input file or from the command line.  Each output page contains a single waveform with time stamps.
 
+  With \verb+-provider=pva+, numeric and string waveform arrays are supported,
+  using the element count returned by the server. Numeric waveforms share a
+  common output column type chosen to hold every waveform's values: mixed
+  signed and unsigned integer arrays are widened to a larger signed type, and
+  combinations with no exact common type (unsigned 64-bit with signed
+  integers, or 32- and 64-bit integers with floating point) are stored as
+  double. String and numeric waveforms must be saved in separate files.
+
 \item \textbf{examples:}
   The following command fetches two waveform PVs and stores them in an SDDS file:
   \begin{verbatim}

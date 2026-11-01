@@ -23,8 +23,10 @@
  *
  * Michael Borland, 2001.
  */
+#include <climits>
 #include <complex>
 #include <iostream>
+#include <vector>
 
 #ifdef _WIN32
 #  include <winsock.h>
@@ -47,6 +49,9 @@
 #include "SDDS.h"
 #include "sddsInput.h"
 #include "SDDSepics.h"
+#if (EPICS_VERSION > 3)
+#  include "pvaWaveform.h"
+#endif
 
 #define CLO_PVNAMES 0
 #define CLO_INPUTSTYLE 1
@@ -120,6 +125,7 @@ long GetWaveformsDataType(long *biggestDataType, long **dataType, char **wavefor
 #if (EPICS_VERSION > 3)
 long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms, epics::pvData::PVStructurePtr pvStructurePtr);
 #endif
+
 int main(int argc, char **argv) {
   SCANNED_ARG *scArg;
   SDDS_TABLE SDDSin, SDDSout;
@@ -150,8 +156,6 @@ int main(int argc, char **argv) {
   epics::pvData::PVStructurePtr pvStructurePtr;
   epics::pvData::PVUnionArrayPtr pvUnionArrayPtr;
   epics::pvData::PVUnionArray::const_svector pvUnionArrayVector;
-  epics::pvData::PVUnionPtr pvUnionPtr;
-  epics::pvData::Type type, unionFieldType;
 #endif
 
   SDDS_RegisterProgramName(argv[0]);
@@ -357,697 +361,16 @@ int main(int argc, char **argv) {
 
   if (providerMode == PROVIDER_PVA) {
 #if (EPICS_VERSION > 3)
-    //Get pvUnionArray
     pvUnionArrayPtr = pvStructurePtr->getSubField<epics::pvData::PVUnionArray>("value");
-    if (!pvUnionArrayPtr) {
-      fprintf(stderr, "Object does not have field value\n");
-      return (1);
-    }
-
-    //Extract array elements
     pvUnionArrayVector = pvUnionArrayPtr->view();
-    for (size_t ii = 0; ii < pvUnionArrayVector.size(); ++ii) {
-      pvUnionPtr = pvUnionArrayVector[ii];
-      if (!pvUnionPtr) {
-        fprintf(stderr, "Object does not have PVUnion field\n");
-        return (1);
-      }
-      type = pvUnionPtr->get()->getField()->getType();
-      switch (type) {
-      case epics::pvData::union_: {
-        pvUnionPtr = pvUnionPtr->get<epics::pvData::PVUnion>();
-        if (!pvUnionPtr) {
-          fprintf(stderr, "Object does not have PVUnion field\n");
-          return (1);
-        }
-        if (pvUnionPtr->getUnion()->isVariant()) {
-          fprintf(stderr, "ERROR: Need code to handle variant union\n");
-          return (1);
-        } else {
-          //Restricted union
-          epics::pvData::ScalarArrayConstPtr scalarArrayConstPtr;
-          epics::pvData::ScalarType scalarType;
-          epics::pvData::PVScalarArrayPtr pvScalarArrayPtr;
-
-          unionFieldType = pvUnionPtr->get()->getField()->getType();
-          switch (unionFieldType) {
-          case epics::pvData::scalarArray: {
-            scalarArrayConstPtr = std::tr1::static_pointer_cast<const epics::pvData::ScalarArray>(pvUnionPtr->get()->getField());
-            pvScalarArrayPtr = std::tr1::static_pointer_cast<epics::pvData::PVScalarArray>(pvUnionPtr->get());
-            waveformLength[ii] = pvScalarArrayPtr->getLength();
-            waveformData[ii] = tmalloc(SizeOfDataType(biggestDatatype) * waveformLength[ii]);
-            scalarType = scalarArrayConstPtr->getElementType();
-            switch (scalarType) {
-            case epics::pvData::pvUByte: {
-              epics::pvData::PVUByteArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<uint8_t>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvByte: {
-              epics::pvData::PVByteArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<int8_t>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvUShort: {
-              epics::pvData::PVUShortArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<unsigned short>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvShort: {
-              epics::pvData::PVShortArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<short>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvUInt: {
-              epics::pvData::PVUIntArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<unsigned int>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvInt: {
-              epics::pvData::PVIntArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<int>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvULong: {
-              epics::pvData::PVULongArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<uint64_t>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvLong: {
-              epics::pvData::PVLongArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<int64_t>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvFloat: {
-              epics::pvData::PVFloatArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<float>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvDouble: {
-              epics::pvData::PVDoubleArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<double>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            case epics::pvData::pvBoolean: {
-              epics::pvData::PVBooleanArray::const_svector dataVector;
-              pvScalarArrayPtr->PVScalarArray::getAs<char>(dataVector);
-              switch (biggestDatatype) {
-              case SDDS_CHARACTER * -1: { //pvUByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_CHARACTER: { //pvByte
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (char *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_USHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (short *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG: { //pvUInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG: { //pvInt
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_ULONG * -1: { //pvULong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (uint32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_LONG * -1: { //pvLong
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (int32_t *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_FLOAT: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (float *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_DOUBLE: {
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (double *)(waveformData[ii]));
-                break;
-              }
-              case SDDS_SHORT * -1: { //pvBoolean
-                std::copy(dataVector.begin(), dataVector.begin() + waveformLength[ii], (unsigned short *)(waveformData[ii]));
-                break;
-              }
-              default: {
-                std::cout << "ERROR: unexpected data type " << std::endl;
-                exit(1);
-              }
-              }
-              break;
-            }
-            default: {
-              std::cout << "ERROR: Need code to handle scalar array type " << scalarType << std::endl;
-              return (1);
-            }
-            }
-            break;
-          }
-          default: {
-            std::cout << "ERROR: DO NOT KNOW WHAT UNION FIELD THIS IS" << unionFieldType << std::endl;
-            return (1);
-          }
-          }
-        }
-        break;
-      }
-      case epics::pvData::unionArray: {
-        std::cout << "Error: Need code to handle union array" << std::endl;
-        return (1);
-        break;
-      }
-      case epics::pvData::scalar: {
-        std::cout << "Error: Need code to handle scalar" << std::endl;
-        return (1);
-        break;
-      }
-      case epics::pvData::scalarArray: {
-        std::cout << "Error: Need code to handle scalar array" << std::endl;
-        return (1);
-        break;
-      }
-      case epics::pvData::structure: {
-        std::cout << "Error: Need code to handle structure" << std::endl;
-        return (1);
-        break;
-      }
-      case epics::pvData::structureArray: {
-        std::cout << "Error: Need code to handle structure array" << std::endl;
-        return (1);
-        break;
-      }
-      default: {
-        std::cout << "ERROR: DO NOT KNOW WHAT THIS IS " << type << std::endl;
-        return (1);
-      }
-      }
+    for (long ii = 0; ii < waveforms; ii++) {
+      epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(pvUnionArrayVector[ii], waveformPV[ii]);
+      if (!array || array->getLength() > LONG_MAX)
+        return 1;
+      waveformLength[ii] = array->getLength();
+      waveformData[ii] = tmalloc(SizeOfDataType(biggestDatatype) * (waveformLength[ii] ? waveformLength[ii] : 1));
+      if (!copyWaveformAsPVA(array, biggestDatatype, waveformData[ii]))
+        SDDS_Bomb((char *)"unsupported PVA waveform storage type");
     }
 #endif
   } else {
@@ -1099,7 +422,7 @@ int main(int argc, char **argv) {
   }
   maxWaveformLength = 0;
   for (i = 0; i < waveforms; i++) {
-    if (biggestDatatype == SDDS_STRING) {
+    if (biggestDatatype == SDDS_STRING && providerMode != PROVIDER_PVA) {
       for (j = 0; j < waveformLength[i]; j++)
         ((char **)waveformData[i])[j] = (char *)&(bufferCopy[i][40 * j]);
     }
@@ -1193,6 +516,10 @@ int main(int argc, char **argv) {
   free_scanargs(&scArg, argc);
   free(dataType);
   for (i = 0; i < waveforms; i++) {
+    if (biggestDatatype == SDDS_STRING && providerMode == PROVIDER_PVA) {
+      for (j = 0; j < waveformLength[i]; j++)
+        free(static_cast<char **>(waveformData[i])[j]);
+    }
     free(waveformData[i]);
   }
   if (waveformCHID)
@@ -1203,7 +530,7 @@ int main(int argc, char **argv) {
     }
     free(waveformPV);
   }
-  if (biggestDatatype == SDDS_STRING) {
+  if (biggestDatatype == SDDS_STRING && providerMode != PROVIDER_PVA) {
     for (i = 0; i < waveforms; i++)
       free(bufferCopy[i]);
     free(bufferCopy);
@@ -1463,166 +790,28 @@ long GetWaveformsDataType(long *biggestDataType, long **dataType, char **wavefor
 
 #if (EPICS_VERSION > 3)
 long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms, epics::pvData::PVStructurePtr pvStructurePtr) {
-  epics::pvData::PVUnionArrayPtr pvUnionArrayPtr;
-  epics::pvData::PVUnionArray::const_svector pvUnionArrayVector;
-  epics::pvData::PVUnionPtr pvUnionPtr;
-  epics::pvData::Type type, unionFieldType;
-  long i, stringType, numericType;
-  stringType = numericType = 0;
-
-  if (!(*dataType = (long *)malloc(sizeof(**dataType) * waveforms)))
-    SDDS_Bomb((char *)"Memory allocation failure!");
-
-  //Get pvUnionArray
-  pvUnionArrayPtr = pvStructurePtr->getSubField<epics::pvData::PVUnionArray>("value");
-  if (!pvUnionArrayPtr) {
-    fprintf(stderr, "Object does not have field value\n");
-    exit(1);
+  epics::pvData::PVUnionArrayPtr values = pvStructurePtr->getSubField<epics::pvData::PVUnionArray>("value");
+  if (!values || values->getLength() != static_cast<size_t>(waveforms))
+    SDDS_Bomb((char *)"invalid PVA multi-channel waveform response");
+  epics::pvData::PVUnionArray::const_svector arrays = values->view();
+  std::vector<epics::pvData::ScalarType> elementTypes(waveforms);
+  bool stringType = false, numericType = false;
+  for (long i = 0; i < waveforms; i++) {
+    epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(arrays[i], waveformPV[i]);
+    if (!array)
+      exit(1);
+    elementTypes[i] = array->getScalarArray()->getElementType();
+    stringType |= elementTypes[i] == epics::pvData::pvString;
+    numericType |= elementTypes[i] != epics::pvData::pvString;
   }
-
-  //Extract array elements
-  pvUnionArrayVector = pvUnionArrayPtr->view();
-  for (size_t j = 0; j < pvUnionArrayVector.size(); ++j) {
-    pvUnionPtr = pvUnionArrayVector[j];
-    if (!pvUnionPtr) {
-      fprintf(stderr, "Object does not have PVUnion field\n");
-      exit(1);
-    }
-    type = pvUnionPtr->get()->getField()->getType();
-    switch (type) {
-    case epics::pvData::union_: {
-      pvUnionPtr = pvUnionPtr->get<epics::pvData::PVUnion>();
-      if (!pvUnionPtr) {
-        fprintf(stderr, "Object does not have PVUnion field\n");
-        exit(1);
-      }
-      if (pvUnionPtr->getUnion()->isVariant()) {
-        fprintf(stderr, "ERROR: Need code to handle variant union\n");
-        exit(1);
-      } else {
-        //Restricted union
-        epics::pvData::ScalarArrayConstPtr scalarArrayConstPtr;
-        epics::pvData::ScalarType scalarType;
-        epics::pvData::PVScalarArrayPtr pvScalarArrayPtr;
-
-        unionFieldType = pvUnionPtr->get()->getField()->getType();
-        switch (unionFieldType) {
-        case epics::pvData::scalarArray: {
-          scalarArrayConstPtr = std::tr1::static_pointer_cast<const epics::pvData::ScalarArray>(pvUnionPtr->get()->getField());
-          scalarType = scalarArrayConstPtr->getElementType();
-          switch (scalarType) {
-          case epics::pvData::pvUByte: {
-            (*dataType)[j] = SDDS_CHARACTER * -1;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvByte: {
-            (*dataType)[j] = SDDS_CHARACTER;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvUShort: {
-            (*dataType)[j] = SDDS_USHORT;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvShort: {
-            (*dataType)[j] = SDDS_SHORT;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvUInt: {
-            (*dataType)[j] = SDDS_ULONG;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvInt: {
-            (*dataType)[j] = SDDS_LONG;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvULong: {
-            (*dataType)[j] = SDDS_ULONG * -1;
-            ;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvLong: {
-            (*dataType)[j] = SDDS_LONG * -1;
-            ;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvFloat: {
-            (*dataType)[j] = SDDS_FLOAT;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvDouble: {
-            (*dataType)[j] = SDDS_DOUBLE;
-            numericType = 1;
-            break;
-          }
-          case epics::pvData::pvBoolean: {
-            (*dataType)[j] = SDDS_SHORT * -1;
-            numericType = 1;
-            break;
-          }
-          default: {
-            std::cout << "ERROR: Need code to handle scalar array type " << scalarType << std::endl;
-            exit(1);
-          }
-          }
-          break;
-        }
-        default: {
-          std::cout << "ERROR: DO NOT KNOW WHAT UNION FIELD THIS IS" << unionFieldType << std::endl;
-          exit(1);
-        }
-        }
-      }
-      break;
-    }
-    case epics::pvData::unionArray: {
-      std::cout << "Error: Need code to handle union array" << std::endl;
-      exit(1);
-      break;
-    }
-    case epics::pvData::scalar: {
-      std::cout << "Error: Need code to handle scalar" << std::endl;
-      exit(1);
-      break;
-    }
-    case epics::pvData::scalarArray: {
-      std::cout << "Error: Need code to handle scalar array" << std::endl;
-      exit(1);
-      break;
-    }
-    case epics::pvData::structure: {
-      std::cout << "Error: Need code to handle structure" << std::endl;
-      exit(1);
-      break;
-    }
-    case epics::pvData::structureArray: {
-      std::cout << "Error: Need code to handle structure array" << std::endl;
-      exit(1);
-      break;
-    }
-    default: {
-      std::cout << "ERROR: DO NOT KNOW WHAT THIS IS " << type << std::endl;
-      exit(1);
-    }
-    }
-  }
-  if (stringType && numericType) {
-    fprintf(stderr, "Error: can not save the string type waveform and numeric waveform data in one file");
-    exit(1);
-  }
-  *biggestDataType = labs((*dataType)[0]);
-  for (i = 1; i < waveforms; i++) {
-    if (labs((*dataType)[i]) < *biggestDataType)
-      *biggestDataType = labs((*dataType)[i]);
-  }
+  if (stringType && numericType)
+    SDDS_Bomb((char *)"can not save the string type waveform and numeric waveform data in one file");
+  if (!(*biggestDataType = commonWaveformTypePVA(elementTypes.data(), waveforms)))
+    SDDS_Bomb((char *)"unsupported PVA scalar array type");
+  /* Every waveform is stored in the common column type. */
+  *dataType = static_cast<long *>(tmalloc(sizeof(**dataType) * waveforms));
+  for (long i = 0; i < waveforms; i++)
+    (*dataType)[i] = *biggestDataType;
   return 0;
 }
 #endif

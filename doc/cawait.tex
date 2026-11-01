@@ -6,6 +6,14 @@
 user-specified conditions are met. Logical operations allow combining
 conditions, and optional commands or subprocesses may be invoked when
 events occur.
+
+After the initial connection, Channel Access and PVAccess subscriptions recover
+when an IOC restarts. Condition evaluation waits until every input is connected
+and has supplied a fresh value; time limits continue to run during an outage.
+The first value after reconnecting establishes a new baseline for
+\verb+changed+ and \verb+monitor+ criteria. A Channel Access input without
+read access is an error at startup; if its updates fail later, \verb+cawait+
+prints a warning and waits for a valid value.
 \item \textbf{examples:}
 Wait for beam current to rise above 5~mA and echo a message:
 \begin{verbatim}

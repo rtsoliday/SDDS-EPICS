@@ -25,13 +25,14 @@ def _binary_directory() -> Path:
   return REPOSITORY_ROOT / "bin" / f"{operating_system}-{platform.machine()}"
 
 
-# Legacy programs compiled only for the tests. ``make test-binaries`` leaves them
+# Legacy programs and unit-check programs (pvaWaveformTest) compiled only for
+# the tests. ``make test-binaries`` leaves them
 # in their component build directories instead of installing them in bin/.
 TEST_ONLY_PROGRAMS = {
   "SDDSepics": {
     "getinjectiontrajectory", "makeboosterbump", "sddsSubtractDispersionOrbit",
     "sddstransferFFtoWaveform", "sddstransferscalartowaveform", "sddswgetdata",
-    "srinitbpmvector", "srinitcorrvector", "srinitvector",
+    "srinitbpmvector", "srinitcorrvector", "srinitvector", "pvaWaveformTest",
   },
   "rampload": {"ramploadnew"},
 }

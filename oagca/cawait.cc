@@ -78,6 +78,8 @@
 #include <cadef.h>
 #include <epicsVersion.h>
 #if (EPICS_VERSION > 3)
+#  include <map>
+#  include <mutex>
 #  include "pvaSDDS.h"
 #  include "pv/thread.h"
 #endif
@@ -169,6 +171,7 @@ Program by Michael Borland, ANL/APS (" EPICS_VERSION_STRING ", " __DATE__ ")\n";
 #define SAME_AS_GIVEN 0x00020U
 #define CHANGED_GIVEN 0x00040U
 #define MONITOR_GIVEN 0x00080U
+#define NUMERIC_CRITERIA (EQUALTO_GIVEN | LOWERLIMIT_GIVEN | UPPERLIMIT_GIVEN | ABOVE_GIVEN | BELOW_GIVEN | CHANGED_GIVEN)
 
 #define OP_NOT CLO_NOT
 #define OP_OR CLO_OR
@@ -187,7 +190,11 @@ typedef struct
   unsigned long flags;
   double value;
   short eventSeen;
+  short valueValid;
+  int eventStatus;
   uint64_t monitorGeneration;
+  uint64_t previousMonitorGeneration;
+  uint64_t disconnectGeneration;
   char stringValue[256];
   long usrValue;
   short changeReferenceLoaded;
@@ -219,8 +226,8 @@ void rpn_log_not(void);
 void rpn_clear_stack();
 void EventHandler(struct event_handler_args event);
 void StringEventHandler(struct event_handler_args event);
+void ConnectionHandler(struct connection_handler_args event);
 void oag_ca_exception_handler(struct exception_handler_args args);
-long hasStarted = 0;
 
 double pendIOTime;
 WAITFOR *waitFor;
@@ -228,6 +235,39 @@ long waitFors;
 
 #if (EPICS_VERSION > 3)
 long waitForEventPVA(PVA_OVERALL *pva, double timeLimit, double interval, long invert);
+
+/** Remember disconnects even when the channel reconnects between monitor polls. */
+class PVAConnectionTracker : public epics::pvaClient::PvaClientChannelStateChangeRequester {
+public:
+  struct State {
+    uint64_t disconnectGeneration = 0;
+    bool connected = false;
+  };
+
+  void channelStateChange(const epics::pvaClient::PvaClientChannelPtr &channel, bool connected) override {
+    std::lock_guard<std::mutex> lock(mutex);
+    State &state = states[channel.get()];
+    state.connected = connected;
+    if (!connected)
+      state.disconnectGeneration++;
+  }
+
+  State snapshot(const epics::pvaClient::PvaClientChannelPtr &channel) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return states[channel.get()];
+  }
+
+private:
+  std::mutex mutex;
+  std::map<const epics::pvaClient::PvaClientChannel *, State> states;
+};
+
+/** Retain the generation before polling so a fresh reconnect value is usable. */
+static long pollWaitMonitorsPVA(PVA_OVERALL *pva) {
+  for (long j = 0; j < waitFors; j++)
+    waitFor[j].previousMonitorGeneration = pva->pvaData[j].monitorGeneration;
+  return PollMonitoredPVA(pva);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -305,7 +345,11 @@ int main(int argc, char **argv) {
         waitFor[waitFors].operation = NULL;
         waitFor[waitFors].changeReferenceLoaded = 0;
         waitFor[waitFors].eventSeen = 0;
+        waitFor[waitFors].valueValid = 0;
+        waitFor[waitFors].eventStatus = ECA_NORMAL;
         waitFor[waitFors].monitorGeneration = 0;
+        waitFor[waitFors].previousMonitorGeneration = 0;
+        waitFor[waitFors].disconnectGeneration = 0;
         waitFors++;
         s_arg[i_arg].n_items += 2;
         break;
@@ -427,6 +471,8 @@ int main(int argc, char **argv) {
 #if (EPICS_VERSION > 3)
     //Allocate memory for pva structure
     allocPVA(&pva, waitFors, 0);
+    pva.stateChangeReqPtr.reset(new PVAConnectionTracker);
+    pva.useStateChangeCallbacks = true;
     //List PV names
     epics::pvData::shared_vector<std::string> names(pva.numPVs);
     epics::pvData::shared_vector<std::string> provider(pva.numPVs);
@@ -464,16 +510,13 @@ int main(int argc, char **argv) {
       return (EXIT_FAILURE);
     }
     for (j = 0; j < pva.numPVs; j++) {
-      unsigned long numericFlags = EQUALTO_GIVEN | LOWERLIMIT_GIVEN |
-                                   UPPERLIMIT_GIVEN | ABOVE_GIVEN |
-                                   BELOW_GIVEN | CHANGED_GIVEN;
       if (pva.pvaData[j].fieldType != epics::pvData::scalar &&
           !pva.pvaData[j].pvEnumeratedStructure) {
         fprintf(stderr, "error (cawait): %s is not a scalar PV\n", waitFor[j].PVname);
         freePVA(&pva);
         return (EXIT_FAILURE);
       }
-      if ((waitFor[j].flags & numericFlags) && !pva.pvaData[j].numeric) {
+      if ((waitFor[j].flags & NUMERIC_CRITERIA) && !pva.pvaData[j].numeric) {
         fprintf(stderr, "error (cawait): numeric comparison requested for nonnumeric PV %s\n", waitFor[j].PVname);
         freePVA(&pva);
         return (EXIT_FAILURE);
@@ -484,7 +527,7 @@ int main(int argc, char **argv) {
       return (EXIT_FAILURE);
     }
     epicsThreadSleep(.1);
-    if (PollMonitoredPVA(&pva) < 0) {
+    if (pollWaitMonitorsPVA(&pva) < 0) {
       fprintf(stderr, "Error (cawait): unable to poll PVA monitors\n");
       freePVA(&pva);
       return (EXIT_FAILURE);
@@ -523,6 +566,19 @@ int main(int argc, char **argv) {
                 waitFor[j].PVname);
         ca_task_exit();
         return (EXIT_FAILURE);
+      }
+      /* The subscription would only report failed updates, so a PV that can
+         never be read would otherwise wait silently until the time limit. */
+      if (!ca_read_access(waitFor[j].channelID)) {
+        fprintf(stderr, "Error (cawait): no read access for %s\n", waitFor[j].PVname);
+        ca_task_exit();
+        return (EXIT_FAILURE);
+      }
+      ca_set_puser(waitFor[j].channelID, &waitFor[j]);
+      if (ca_change_connection_event(waitFor[j].channelID, ConnectionHandler) != ECA_NORMAL) {
+        fprintf(stderr, "error: unable to track connection for PV %s\n", waitFor[j].PVname);
+        ca_task_exit();
+        return EXIT_FAILURE;
       }
       waitFor[j].eventSeen = -1;
       if (!(waitFor[j].flags & SAME_AS_GIVEN)) {
@@ -733,10 +789,25 @@ int main(int argc, char **argv) {
   return (EXIT_FAILURE);
 }
 
+/** Report a failed subscription update once until the PV delivers a value again. */
+static void reportEventFailure(WAITFOR *condition, int status) {
+  condition->valueValid = 0;
+  if (condition->eventStatus != status)
+    fprintf(stderr, "warning (cawait): update for %s failed (%s); waiting for a valid value\n",
+            condition->PVname, ca_message(status));
+  condition->eventStatus = status;
+}
+
 void EventHandler(struct event_handler_args event) {
   struct dbr_time_double *dbrValue;
   long index;
   index = *((long *)event.usr);
+  if (event.status != ECA_NORMAL || !event.dbr) {
+    reportEventFailure(&waitFor[index], event.status == ECA_NORMAL ? ECA_GETFAIL : event.status);
+    return;
+  }
+  waitFor[index].valueValid = 1;
+  waitFor[index].eventStatus = ECA_NORMAL;
   dbrValue = (struct dbr_time_double *)event.dbr;
   waitFor[index].value = (double)dbrValue->value;
   if (waitFor[index].eventSeen == -1)
@@ -749,12 +820,28 @@ void StringEventHandler(struct event_handler_args event) {
   struct dbr_time_string *dbrValue;
   long index;
   index = *((long *)event.usr);
+  if (event.status != ECA_NORMAL || !event.dbr) {
+    reportEventFailure(&waitFor[index], event.status == ECA_NORMAL ? ECA_GETFAIL : event.status);
+    return;
+  }
+  waitFor[index].valueValid = 1;
+  waitFor[index].eventStatus = ECA_NORMAL;
   dbrValue = (struct dbr_time_string *)event.dbr;
   snprintf(waitFor[index].stringValue, sizeof(waitFor[index].stringValue), "%s", (char *)dbrValue->value);
   if (waitFor[index].eventSeen == -1)
     waitFor[index].eventSeen = 0;
   else
     waitFor[index].eventSeen = 1;
+}
+
+/** Invalidate cached values until the subscription delivers a fresh value. */
+void ConnectionHandler(struct connection_handler_args event) {
+  WAITFOR *condition = static_cast<WAITFOR *>(ca_puser(event.chid));
+  if (condition && event.op == CA_OP_CONN_DOWN) {
+    condition->valueValid = 0;
+    condition->eventSeen = -1;
+    condition->changeReferenceLoaded = 0;
+  }
 }
 
 void sleep_us(unsigned int nusecs) {
@@ -784,35 +871,19 @@ long waitForEvent(double timeLimit, double interval,
 #ifdef DEBUG
     fprintf(stderr, "At top of while loop in waitForEvent()\n");
 #endif
-    if (!hasStarted) {
-      for (j = 0; j < waitFors; j++) {
-        /* request data for all PVs */
-        if (ca_get(waitFor[j].channelType, waitFor[j].channelID,
-                   (waitFor[j].channelType == DBF_DOUBLE ? (void *)&waitFor[j].value : (void *)&waitFor[j].stringValue)) != ECA_NORMAL) {
-          fprintf(stderr, "Error (cawait): problem doing ca_get for %s\n",
-                  waitFor[j].PVname);
-          ca_task_exit();
-          exit(EXIT_FAILURE);
-        }
-      }
-      if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
-        fprintf(stderr, "Error (cawait): problem doing ca_get for PVs\n");
-        ca_task_exit();
-        exit(EXIT_FAILURE);
-      }
-      hasStarted = 1;
-#ifdef DEBUG
-      for (j = 0; j < waitFors; j++) {
-        switch (waitFor[j].channelType) {
-        case DBF_DOUBLE:
-          fprintf(stderr, "Initial %s = %e\n", waitFor[j].PVname, waitFor[j].value);
-          break;
-        default:
-          fprintf(stderr, "Initial %s = %s\n", waitFor[j].PVname, waitFor[j].stringValue);
-          break;
-        }
-      }
-#endif
+    /* libca restores subscriptions after reconnect. Never evaluate cached
+       values (including inverted conditions) while any input is unavailable. */
+    bool ready = true;
+    for (j = 0; j < waitFors; j++) {
+      if (ca_state(waitFor[j].channelID) != cs_conn || !waitFor[j].valueValid)
+        ready = false;
+    }
+    if (!ready) {
+      /* Initial and reconnect values must be evaluated even when the user's
+         condition-check interval exceeds the time limit. */
+      ca_pend_event(interval < 0.01 ? interval : 0.01);
+      timeNow = getTimeInSecs();
+      continue;
     }
     for (j = 0; j < waitFors; j++) {
       if (waitFor[j].flags & CHANGED_GIVEN && !waitFor[j].changeReferenceLoaded) {
@@ -894,27 +965,60 @@ long waitForEvent(double timeLimit, double interval,
 long waitForEventPVA(PVA_OVERALL *pva, double timeLimit, double interval, long invert) {
   double time0, timeNow;
   long j, k, result, term;
+  std::tr1::shared_ptr<PVAConnectionTracker> connections =
+    std::tr1::static_pointer_cast<PVAConnectionTracker>(pva->stateChangeReqPtr);
   time0 = getTimeInSecs();
   if (timeLimit > 0)
     timeLimit += time0;
   timeNow = getTimeInSecs();
   while (timeLimit < 0 || timeNow < timeLimit) {
-    if (!hasStarted) {
-      hasStarted = 1;
-    }
+    /* Each poll consumes one queued update, so poll exactly once after each
+       sleep; polling again before evaluating would skip transient values. */
+    bool ready = true;
     for (j = 0; j < waitFors; j++) {
-      if (!pva->isConnected[j])
-        return PVA_ERROR;
-      if (pva->isConnected[j] &&
-          (pva->pvaData[j].fieldType == epics::pvData::scalar ||
-           pva->pvaData[j].pvEnumeratedStructure)) {
-        if (waitFor[j].flags & CHANGED_GIVEN && !waitFor[j].changeReferenceLoaded) {
-          if (!pva->pvaData[j].getData || !pva->pvaData[j].getData[0].values)
-            return PVA_ERROR;
-          waitFor[j].changeReference = pva->pvaData[j].getData[0].values[0];
-          waitFor[j].changeReferenceLoaded = 1;
-        }
+      PVAConnectionTracker::State connection =
+        connections->snapshot(pva->pvaClientChannelArray[pva->pvaData[j].L2Ptr]);
+      if (connection.disconnectGeneration != waitFor[j].disconnectGeneration) {
+        waitFor[j].disconnectGeneration = connection.disconnectGeneration;
+        waitFor[j].valueValid = 0;
+        waitFor[j].eventSeen = 0;
+        waitFor[j].changeReferenceLoaded = 0;
+        /* A poll may already have read the first reconnect value. Accept it
+           as the baseline without waiting for an additional update. */
+        waitFor[j].monitorGeneration = waitFor[j].previousMonitorGeneration;
       }
+      if (!connection.connected || !pva->isConnected[j]) {
+        waitFor[j].valueValid = 0;
+        waitFor[j].eventSeen = 0;
+        waitFor[j].changeReferenceLoaded = 0;
+        waitFor[j].monitorGeneration = pva->pvaData[j].monitorGeneration;
+      }
+      if (!connection.connected || !pva->isConnected[j] || pva->pvaData[j].numMonitorReadings == 0 ||
+          (!waitFor[j].valueValid &&
+           pva->pvaData[j].monitorGeneration == waitFor[j].monitorGeneration)) {
+        ready = false;
+        continue;
+      }
+      waitFor[j].valueValid = 1;
+      if (pva->pvaData[j].fieldType != epics::pvData::scalar &&
+          !pva->pvaData[j].pvEnumeratedStructure)
+        return PVA_ERROR;
+      if ((waitFor[j].flags & NUMERIC_CRITERIA) &&
+          (!pva->pvaData[j].numeric || !pva->pvaData[j].monitorData[0].values))
+        return PVA_ERROR;
+      if (waitFor[j].flags & CHANGED_GIVEN && !waitFor[j].changeReferenceLoaded) {
+        waitFor[j].changeReference = pva->pvaData[j].monitorData[0].values[0];
+        waitFor[j].changeReferenceLoaded = 1;
+      }
+    }
+    if (!ready) {
+      /* As in the CA path, check unavailable inputs often so that initial and
+         reconnect values are evaluated even when the interval is long. */
+      epicsThreadSleep(interval < 0.01 ? interval : 0.01);
+      if (pollWaitMonitorsPVA(pva) < 0)
+        return PVA_ERROR;
+      timeNow = getTimeInSecs();
+      continue;
     }
     rpn_clear_stack();
     term = -1;
@@ -1003,7 +1107,7 @@ long waitForEventPVA(PVA_OVERALL *pva, double timeLimit, double interval, long i
         return EVENT;
     }
     epicsThreadSleep(interval);
-    if (PollMonitoredPVA(pva) < 0)
+    if (pollWaitMonitorsPVA(pva) < 0)
       return PVA_ERROR;
     timeNow = getTimeInSecs();
   }
@@ -1082,6 +1186,9 @@ void oag_ca_exception_handler(struct exception_handler_args args) {
       "Fatal",
       "Fatal",
       "Fatal"};
+
+  if (args.stat == ECA_DISCONN || args.stat == ECA_DISCONNCHID)
+    return;
 
   severityInt = CA_EXTRACT_SEVERITY(args.stat);
 
