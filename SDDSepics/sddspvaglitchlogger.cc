@@ -406,7 +406,7 @@ typedef struct
   long row, *pointsLeft;
   long numDatasets;
   char *inputfile, *outputDir;
-  double HourNow, LastHour;
+  double JulianDayNow, YearNow;
   char temp[1024];
   double StartTime, StartHour, StartJulianDay, StartDay, StartYear, StartMonth;
   double EpochTime, TimeOfDay, DayOfMonth;
@@ -420,6 +420,7 @@ typedef struct
   char **triggerControlName, **triggerControlMessage;
   char **glitchControlName, **glitchControlMessage;
   double *glitchValue, *triggerValue;
+  bool *glitchHasValue, *triggerHasValue; /* set by each channel's first good read */
   double **delayedGlitchValue, **delayedTriggerValue;
   double tmpValue;
   int delayedGlitchValuesInitialized, delayedTriggerValuesInitialized;
@@ -751,10 +752,12 @@ int main(int argc, char **argv) {
     if (!(logger.glitchControlName = (char **)malloc(sizeof(char *) * logger.glitchChannels)) ||
         !(logger.glitchControlMessage = (char **)malloc(sizeof(char *) * logger.glitchChannels)) ||
         !(logger.glitchValue = (double *)malloc(sizeof(double) * logger.glitchChannels)) ||
+        !(logger.glitchHasValue = (bool *)calloc(logger.glitchChannels, sizeof(bool))) ||
         !(logger.glitched = (short *)malloc(sizeof(short) * logger.glitchChannels)) ||
         !(logger.triggerControlName = (char **)malloc(sizeof(char *) * logger.triggerChannels)) ||
         !(logger.triggerControlMessage = (char **)malloc(sizeof(char *) * logger.triggerChannels)) ||
         !(logger.triggerValue = (double *)malloc(sizeof(double) * logger.triggerChannels)) ||
+        !(logger.triggerHasValue = (bool *)calloc(logger.triggerChannels, sizeof(bool))) ||
         !(logger.triggered = (short *)malloc(sizeof(short) * logger.triggerChannels)) ||
         !(logger.alarmed = (short *)malloc(sizeof(short) * alarmTrigChannels)) ||
         !(logger.severity = (short *)malloc(sizeof(short) * alarmTrigChannels)))
@@ -830,7 +833,6 @@ int main(int argc, char **argv) {
     /* old_glitchs=glitchChannels; */
     /* old_triggers=triggerChannels; */
     logger.PingTime = getTimeInSecs() - 2;
-    logger.HourNow = getHourOfDay();
     for (i = 0; i < logger.numDatasets; i++)
       logger.datasets[i].TriggerTime = getTimeInSecs();
 
@@ -864,23 +866,16 @@ int main(int argc, char **argv) {
           }
         }
       }
-      logger.LastHour = logger.HourNow;
-      logger.HourNow = getHourOfDay();
-#if DEBUG
-      if (fabs(logger.HourNow - logger.LastHour) > 0.167)
-        fprintf(stderr, "%le seconds left\n", logger.quitingTime - getTimeInSecs());
-#endif
-      /* Subtract time interval from last hour to reduce problems with apparent clock
-       * nonmonotonicity on Solaris.  I think this results from once-daily correction
-       * of the clock.
+      makeTimeBreakdown(getTimeInSecs(), NULL, NULL, NULL, &logger.JulianDayNow, NULL, &logger.YearNow, NULL);
+      /* Rotate on a calendar-date change, not on the repeated hour at DST end
+       * or on small backward clock corrections. The process and PV channels
+       * remain active while the daily SDDS files are replaced.
        */
       //Handle new files if we start a new day
-      if (logger.HourNow < (logger.LastHour - logger.TimeInterval / 3600.0)) {
+      if ((long)logger.YearNow != (long)logger.StartYear || (long)logger.JulianDayNow != (long)logger.StartJulianDay) {
 #if DEBUG
-        fprintf(stderr, "Starting new file: HourNow=%le, LastHour=%le\n",
-                logger.HourNow, logger.LastHour);
+        fprintf(stderr, "Starting daily files for %04ld-%03ld\n", (long)logger.YearNow, (long)logger.JulianDayNow);
 #endif
-        /* after midnight or input file is modified, must start new file */
         /* first,terminate the old files*/
         for (i = 0; i < logger.numDatasets; i++) {
           if (logger.disconnected[i]) {
@@ -926,16 +921,15 @@ int main(int argc, char **argv) {
         /*1. generate file name */
         for (i = 0; i < logger.numDatasets; i++) {
           logger.disconnected[i] = 0;
-          logger.servicingTrigger[i] = 0;
-          logger.writingPage[i] = 0;
-          logger.pointsLeft[i] = logger.glitchAfter;
-          /*  trigBeforeCount[i]=0; */
           logger.tableStarted[i] = 0;
-          logger.datasets[i].triggerMode = 0;
+          /* Keep the circular buffer and pending trigger, including its
+           * remaining after-trigger samples and rearm state. Discarding the
+           * capture here leaves a numeric trigger permanently disarmed and
+           * makes the next page overrun its row allocation.
+           */
           snprintf(logger.temp, sizeof(logger.temp), "%s%s", logger.outputDir, logger.datasets[i].OutputRootname);
-          snprintf(logger.temp, sizeof(logger.temp), "%s", MakeDailyGenerationFilename(logger.temp, 4, (char *)".", 0));
-          logger.datasets[i].outputFile = (char *)tmalloc(sizeof(char) * (strlen(logger.temp) + 1));
-          strcpy(logger.datasets[i].outputFile, logger.temp);
+          free(logger.datasets[i].outputFile);
+          logger.datasets[i].outputFile = MakeDailyGenerationFilename(logger.temp, 4, (char *)".", 0);
 #if DEBUG
           fprintf(stderr, "New output file is %s\n", logger.datasets[i].outputFile);
 #endif
@@ -1065,6 +1059,16 @@ int main(int argc, char **argv) {
         for (j = 0; j < pvaGlitch->numPVs; j++) {
           if (pvaGlitch->isConnected[j]) {
             logger.glitchValue[j] = pvaGlitch->pvaData[j].getData[0].values[0];
+            if (!logger.glitchHasValue[j]) {
+              //Start this channel's history from its first good read
+              for (i = 0; i <= logger.glitchDelay; i++)
+                logger.delayedGlitchValue[i][j] = logger.glitchValue[j];
+              logger.glitchRequest[j].baselineValue = logger.glitchValue[j];
+              logger.glitchHasValue[j] = true;
+            }
+          } else if (logger.glitchHasValue[j]) {
+            //A disconnected channel has no new value, so repeat its last good read
+            logger.glitchValue[j] = logger.delayedGlitchValue[logger.glitchDelay][j];
           } else {
             logger.glitchValue[j] = 0;
           }
@@ -1082,6 +1086,16 @@ int main(int argc, char **argv) {
         for (j = 0; j < pvaTrigger->numPVs; j++) {
           if (pvaTrigger->isConnected[j]) {
             logger.triggerValue[j] = pvaTrigger->pvaData[j].getData[0].values[0];
+            if (!logger.triggerHasValue[j]) {
+              //Start this channel's history from its first good read
+              for (i = 0; i <= logger.glitchDelay; i++)
+                logger.delayedTriggerValue[i][j] = logger.triggerValue[j];
+              logger.triggerRequest[j].value = logger.triggerValue[j];
+              logger.triggerHasValue[j] = true;
+            }
+          } else if (logger.triggerHasValue[j]) {
+            //A disconnected channel has no new value, so repeat its last good read
+            logger.triggerValue[j] = logger.delayedTriggerValue[logger.glitchDelay][j];
           } else {
             logger.triggerValue[j] = 0;
           }
@@ -1105,11 +1119,11 @@ int main(int argc, char **argv) {
         logger.CAerrors += pvaAlarm->numNotConnected;
         freePVAGetReadings(pvaAlarm);
       }
-      //If CA errors then restart loop
+      //If CA errors then count the step but hold the ring position. The sample
+      //stored below goes in this node, so no node is left holding a sample from
+      //an earlier pass and a capture in progress keeps its samples.
       if (logger.CAerrors) {
         logger.Step++;
-        for (i = 0; i < logger.numDatasets; i++)
-          logger.datasets[i].Node = logger.datasets[i].Node->next;
       }
 
       //Setup Glitch delay system
@@ -1165,6 +1179,8 @@ int main(int argc, char **argv) {
       //Check Glitch values
       if (logger.glitchChannels) {
         for (iGlitch = 0; iGlitch < logger.glitchChannels; iGlitch++) {
+          if (!logger.glitchHasValue[iGlitch])
+            continue;
           if (logger.verbose)
             printf("glitch quantity %s: baseline=%.2f delta=%.2f current=%.2f.\n",
                    logger.glitchRequest[iGlitch].controlName,
@@ -1205,6 +1221,8 @@ int main(int argc, char **argv) {
       //Check Trigger values
       if (logger.triggerChannels) {
         for (iTrigger = 0; iTrigger < logger.triggerChannels; iTrigger++) {
+          if (!logger.triggerHasValue[iTrigger])
+            continue;
           if (logger.verbose)
             printf("Trigger %s: level=%.2f direction=%c previous=%.2f current=%.2f\n",
                    logger.triggerRequest[iTrigger].controlName,
@@ -1505,6 +1523,8 @@ void InitializeVariables(LOGGER_DATA *logger) {
   logger->glitchControlMessage = NULL;
   logger->glitchValue = NULL;
   logger->triggerValue = NULL;
+  logger->glitchHasValue = NULL;
+  logger->triggerHasValue = NULL;
   logger->delayedGlitchValue = NULL;
   logger->delayedTriggerValue = NULL;
   logger->delayedGlitchValuesInitialized = 0;
@@ -2364,9 +2384,7 @@ int ReadInputFiles(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrigRequest, lo
     logger->datasets[i].pva = new PVA_OVERALL();
 
     snprintf(logger->temp, sizeof(logger->temp), "%s%s", logger->outputDir, logger->datasets[i].OutputRootname);
-    snprintf(logger->temp, sizeof(logger->temp), "%s", MakeDailyGenerationFilename(logger->temp, 4, (char *)".", 0));
-    logger->datasets[i].outputFile = (char *)tmalloc(sizeof(char) * (strlen(logger->temp) + 1));
-    strcpy(logger->datasets[i].outputFile, logger->temp);
+    logger->datasets[i].outputFile = MakeDailyGenerationFilename(logger->temp, 4, (char *)".", 0);
     if (logger->verbose)
       fprintf(stdout, "output file is %s\n", logger->datasets[i].outputFile);
 #if DEBUG
@@ -2668,6 +2686,7 @@ long getGlitchLoggerData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrigReque
         bomb((char *)"Zero rows defined in input file.\n", NULL);
       if (!(logger->datasets = (DATASETS *)realloc(logger->datasets, sizeof(DATASETS) * (logger->numDatasets))))
         SDDS_Bomb((char *)"Memory allocation failure for datasets");
+      (logger->datasets + (logger->numDatasets) - 1)->ReadbackIndex = NULL;
       (logger->datasets + (logger->numDatasets) - 1)->variables = rows;
       (logger->datasets + (logger->numDatasets) - 1)->ControlName = (char **)SDDS_GetColumn(&inSet, ControlNameColumnName);
       if (noReadbackName)
@@ -3020,7 +3039,10 @@ void startGlitchLogFiles(LOGGER_DATA *logger, ALARMTRIG_REQUEST *alarmTrigReques
                           NULL, NULL, SDDS_SHORT, 0) < 0) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     }
+    free((logger->datasets + i)->ReadbackIndex);
     (logger->datasets + i)->ReadbackIndex = (long *)malloc(sizeof(long) * ((logger->datasets + i)->variables));
+    if (!(logger->datasets + i)->ReadbackIndex)
+      SDDS_Bomb((char *)"Memory allocation failure for readback indices");
     for (j = 0; j < (logger->datasets)[i].variables; j++) {
       if (((logger->datasets + i)->elements)[j] == 1) {
         if (((logger->datasets + i)->ReadbackIndex[j] = SDDS_GetColumnIndex((logger->datasets + i)->dataset,
@@ -3867,10 +3889,11 @@ void CheckTriggerAndFlushData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrig
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
               }
             }
+            /* Only nodes holding a sample take a row. */
+            logger->row++;
           }
           (logger->datasets)[i].Node->hasdata = 0;
           (logger->datasets)[i].Node = (logger->datasets)[i].Node->next;
-          logger->row++;
         } while ((logger->datasets)[i].Node != glitchNode[i]->next);
         if (!(logger->disconnected)[i]) {
           if (!SDDS_DisconnectFile((logger->datasets)[i].dataset))

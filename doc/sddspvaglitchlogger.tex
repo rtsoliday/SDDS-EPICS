@@ -7,6 +7,11 @@ logs values whenever configured trigger or glitch conditions occur.  An input
 SDDS file lists the PVs to read and optional trigger parameters; a separate
 trigger file may be provided to define the triggers.  Data are written to
 files in the given directory or using a supplied rootname.
+Daily output files are rotated when the local calendar date changes; the logger
+continues running with its existing PV connections and circular buffers.
+A capture in progress at midnight is completed in the new daily file, retaining
+its original trigger time and before/after samples. A daylight-saving fallback
+within the same date does not rotate files.
 
 \item \textbf{examples:}
 The following command monitors PVs listed in \verb+pvlist.sdds+ for one day

@@ -560,6 +560,7 @@ long ReadCAValues(char **deviceName, char **readMessage,
 #define DEBUG 1
 
 int runControlPingWhileSleep(double sleepTime);
+static void serviceRunControl(void);
 void interrupt_handler(int sig);
 void sigint_interrupt_handler(int sig);
 void rc_interrupt_handler(void);
@@ -579,7 +580,7 @@ int main(int argc, char **argv) {
   int readCAvalues = 1;
   /*monitoring time parameters */
   long totalTimeSet = 0;
-  double TotalTime, quitingTime, PingTime;
+  double TotalTime, quitingTime;
   /* -sampleInterval */
   double TimeInterval = DEFAULT_TIME_INTERVAL;
 
@@ -592,7 +593,7 @@ int main(int argc, char **argv) {
 
   char *inputfile = NULL, *outputDir = NULL;
 
-  double HourNow, LastHour;
+  double JulianDayNow, YearNow;
   char temp[1024];
   double StartTime, StartHour, StartJulianDay, StartDay, StartYear, StartMonth;
   double EpochTime, TimeOfDay, DayOfMonth;
@@ -606,7 +607,7 @@ int main(int argc, char **argv) {
   long lastConditionsFailed = 0;
   long Step;
   double ElapsedTime;
-  long CAerrors = 0, verbose = 0;
+  long CAerrors = 0, readErrors = 0, verbose = 0;
 
   long baselineStarted = 0;
   char **triggerControlName = NULL, **triggerControlMessage = NULL;
@@ -1064,9 +1065,7 @@ int main(int argc, char **argv) {
     datasets[i].triggerMode = 0;
 
     sprintf(temp, "%s%s", outputDir, datasets[i].OutputRootname);
-    sprintf(temp, "%s", MakeDailyGenerationFilename(temp, 4, ".", 0));
-    datasets[i].outputFile = tmalloc(sizeof(char) * (strlen(temp) + 1));
-    strcpy(datasets[i].outputFile, temp);
+    datasets[i].outputFile = MakeDailyGenerationFilename(temp, 4, ".", 0);
     if (verbose)
       fprintf(stdout, "output file is %s\n", datasets[i].outputFile);
 #if DEBUG
@@ -1253,23 +1252,11 @@ int main(int argc, char **argv) {
     /* old_alarms=alarmTrigChannels; */
     /* old_glitchs=glitchChannels; */
     /* old_triggers=triggerChannels; */
-    PingTime = getTimeInSecs() - 2;
-    HourNow = getHourOfDay();
     for (i = 0; i < numDatasets; i++)
       datasets[i].TriggerTime = getTimeInSecs();
     while (getTimeInSecs() <= quitingTime) {
       ElapsedTime = getTimeInSecs() - StartTime;
-#ifdef USE_RUNCONTROL
-      if (rcParam.PV) {
-        if (PingTime + 2 < getTimeInSecs()) {
-          PingTime = getTimeInSecs();
-          if (runControlPingWhileSleep(0)) {
-            fprintf(stderr, "Problem pinging the run control record2.\n");
-            return (1);
-          }
-        }
-      }
-#endif
+      serviceRunControl();
       if (Step) {
 #ifdef USE_RUNCONTROL
         if ((rcParam.PV) && (TimeInterval > 2)) {
@@ -1300,24 +1287,18 @@ int main(int argc, char **argv) {
           }
         }
       }
-      LastHour = HourNow;
-      HourNow = getHourOfDay();
+      makeTimeBreakdown(getTimeInSecs(), NULL, NULL, NULL, &JulianDayNow, NULL, &YearNow, NULL);
+      /* Rotate on a calendar-date change, not on the repeated hour at DST end
+       * or on small backward clock corrections. The process and CA channels
+       * remain active while the daily SDDS files are replaced.
+       */
+      if ((long)YearNow != (long)StartYear || (long)JulianDayNow != (long)StartJulianDay) {
 #if DEBUG
-      if (fabs(HourNow - LastHour) > 0.167)
-        fprintf(stderr, "%le seconds left\n", quitingTime - getTimeInSecs());
+        fprintf(stderr, "Starting daily files for %04ld-%03ld\n", (long)YearNow, (long)JulianDayNow);
 #endif
-      /* Subtract time interval from last hour to reduce problems with apparent clock
-           * nonmonotonicity on Solaris.  I think this results from once-daily correction
-           * of the clock.
-           */
-      if (HourNow < (LastHour - TimeInterval / 3600.0)) {
-#if DEBUG
-        fprintf(stderr, "Starting new file: HourNow=%le, LastHour=%le\n",
-                HourNow, LastHour);
-#endif
-        /* after midnight or input file is modified, must start new file */
         /* first,terminate the old files*/
         for (i = 0; i < numDatasets; i++) {
+          serviceRunControl();
           if (disconnected[i]) {
             if (!SDDS_ReconnectFile(datasets[i].dataset))
               SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
@@ -1360,17 +1341,16 @@ int main(int argc, char **argv) {
         /* then, start new files */
         /*1. generate file name */
         for (i = 0; i < numDatasets; i++) {
+          serviceRunControl();
           disconnected[i] = 0;
-          servicingTrigger[i] = 0;
-          writingPage[i] = 0;
-          pointsLeft[i] = glitchAfter;
-          /*  trigBeforeCount[i]=0; */
           tableStarted[i] = 0;
-          datasets[i].triggerMode = 0;
+          /* Keep the circular buffer and pending trigger, including its
+           * remaining after-trigger samples and rearm state. Discarding the
+           * capture here leaves a numeric trigger permanently disarmed.
+           */
           sprintf(temp, "%s%s", outputDir, datasets[i].OutputRootname);
-          sprintf(temp, "%s", MakeDailyGenerationFilename(temp, 4, ".", 0));
-          datasets[i].outputFile = tmalloc(sizeof(char) * (strlen(temp) + 1));
-          strcpy(datasets[i].outputFile, temp);
+          free(datasets[i].outputFile);
+          datasets[i].outputFile = MakeDailyGenerationFilename(temp, 4, ".", 0);
 #if DEBUG
           fprintf(stderr, "New output file is %s\n", datasets[i].outputFile);
 #endif
@@ -1556,48 +1536,55 @@ int main(int argc, char **argv) {
       }
 
       if (glitchChannels) { /*read glitch trigger values */
-        CAerrors += ReadScalarValues(glitchControlName, glitchControlMessage, NULL,
-                                     glitchValue, glitchChannels, glitchCHID, pendIOtime);
-        /* Setup glitch delay system */
-        if (delayedGlitchValuesInitialized) {
-          for (j = 0; j < glitchChannels; j++) {
-            tmpValue = glitchValue[j];
-            glitchValue[j] = delayedGlitchValue[0][j];
-            for (i = 0; i < glitchDelay; i++) {
-              delayedGlitchValue[i][j] = delayedGlitchValue[i + 1][j];
-            }
-            delayedGlitchValue[glitchDelay][j] = tmpValue;
-          }
-        } else {
-          for (i = 0; i <= glitchDelay; i++) {
+        readErrors = ReadScalarValues(glitchControlName, glitchControlMessage, NULL,
+                                      glitchValue, glitchChannels, glitchCHID, pendIOtime);
+        CAerrors += readErrors;
+        /* Setup glitch delay system. A failed read stores 0, so it stays out of
+         * the delay line, where the next good step would take it for a reading.
+         */
+        if (!readErrors) {
+          if (delayedGlitchValuesInitialized) {
             for (j = 0; j < glitchChannels; j++) {
-              delayedGlitchValue[i][j] = glitchValue[j];
+              tmpValue = glitchValue[j];
+              glitchValue[j] = delayedGlitchValue[0][j];
+              for (i = 0; i < glitchDelay; i++) {
+                delayedGlitchValue[i][j] = delayedGlitchValue[i + 1][j];
+              }
+              delayedGlitchValue[glitchDelay][j] = tmpValue;
             }
+          } else {
+            for (i = 0; i <= glitchDelay; i++) {
+              for (j = 0; j < glitchChannels; j++) {
+                delayedGlitchValue[i][j] = glitchValue[j];
+              }
+            }
+            delayedGlitchValuesInitialized = 1;
           }
-          delayedGlitchValuesInitialized = 1;
         }
       }
       if (triggerChannels) { /*read trigger values */
-        CAerrors += ReadScalarValues(triggerControlName, triggerControlMessage, NULL,
-                                     triggerValue, triggerChannels, triggerCHID, pendIOtime);
-        /* Setup trigger delay system */
-
-        if (delayedTriggerValuesInitialized) {
-          for (j = 0; j < triggerChannels; j++) {
-            tmpValue = triggerValue[j];
-            triggerValue[j] = delayedTriggerValue[0][j];
-            for (i = 0; i < glitchDelay; i++) {
-              delayedTriggerValue[i][j] = delayedTriggerValue[i + 1][j];
-            }
-            delayedTriggerValue[glitchDelay][j] = tmpValue;
-          }
-        } else {
-          for (i = 0; i <= glitchDelay; i++) {
+        readErrors = ReadScalarValues(triggerControlName, triggerControlMessage, NULL,
+                                      triggerValue, triggerChannels, triggerCHID, pendIOtime);
+        CAerrors += readErrors;
+        /* Setup trigger delay system. A failed read stays out of it, as above. */
+        if (!readErrors) {
+          if (delayedTriggerValuesInitialized) {
             for (j = 0; j < triggerChannels; j++) {
-              delayedTriggerValue[i][j] = triggerValue[j];
+              tmpValue = triggerValue[j];
+              triggerValue[j] = delayedTriggerValue[0][j];
+              for (i = 0; i < glitchDelay; i++) {
+                delayedTriggerValue[i][j] = delayedTriggerValue[i + 1][j];
+              }
+              delayedTriggerValue[glitchDelay][j] = tmpValue;
             }
+          } else {
+            for (i = 0; i <= glitchDelay; i++) {
+              for (j = 0; j < triggerChannels; j++) {
+                delayedTriggerValue[i][j] = triggerValue[j];
+              }
+            }
+            delayedTriggerValuesInitialized = 1;
           }
-          delayedTriggerValuesInitialized = 1;
         }
       }
       if (!CAerrors) {
@@ -1735,6 +1722,7 @@ int main(int argc, char **argv) {
         }
         if (readCAvalues) {
           for (i = 0; i < numDatasets; i++) {
+            serviceRunControl();
             CAerrors += ReadCAValues(datasets[i].ControlName, NULL, NULL, datasets[i].values, datasets[i].elements,
                                      datasets[i].variables, datasets[i].chid, pendIOtime);
           }
@@ -1769,6 +1757,13 @@ int main(int argc, char **argv) {
                                  StartDay, StartYear, StartMonth,
                                  TimeStamp, verbose, row, lastConditionsFailed);
         //}
+      } else {
+        /* A failed trigger read stores no sample. Count the step but hold the
+         * ring position, so no node is left holding a sample from an earlier
+         * pass and a capture in progress keeps its samples.
+         */
+        Step++;
+        continue;
       }
       /* old_datasets=numDatasets; */
       /* old_alarms=alarmTrigChannels; */
@@ -2127,6 +2122,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
         bomb("Zero rows defined in input file.\n", NULL);
       if (!(*datasets = realloc(*datasets, sizeof(**datasets) * (*numDatasets))))
         SDDS_Bomb("Memory allocation failure for datasets");
+      (*datasets + (*numDatasets) - 1)->ReadbackIndex = NULL;
       (*datasets + (*numDatasets) - 1)->variables = rows;
       (*datasets + (*numDatasets) - 1)->ControlName = (char **)SDDS_GetColumn(&inSet, ControlNameColumnName);
       if (noReadbackName)
@@ -2411,6 +2407,7 @@ void startGlitchLogFiles(DATASETS **datasets, long numDatasets,
                    StartYear, TimeStamp);
 
   for (i = 0; i < numDatasets; i++) {
+    serviceRunControl();
     useArrays = 0;
     for (j = 0; j < (*datasets + i)->variables; j++) {
       if (((*datasets + i)->elements)[j] != 1) {
@@ -2465,8 +2462,11 @@ void startGlitchLogFiles(DATASETS **datasets, long numDatasets,
                           NULL, NULL, SDDS_SHORT, 0) < 0) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     }
+    free((*datasets + i)->ReadbackIndex);
     (*datasets + i)->ReadbackIndex =
       malloc(sizeof(*((*datasets + i)->ReadbackIndex)) * ((*datasets + i)->variables));
+    if (!(*datasets + i)->ReadbackIndex)
+      SDDS_Bomb("Memory allocation failure for readback indices");
     for (j = 0; j < (*datasets)[i].variables; j++) {
       if (((*datasets + i)->elements)[j] == 1) {
         if (((*datasets + i)->ReadbackIndex[j] = SDDS_GetColumnIndex((*datasets + i)->dataset,
@@ -3051,6 +3051,7 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
   char **executeScript = NULL;
 
   for (i = 0; i < numDatasets; i++) {
+    serviceRunControl();
     if (verbose)
       fprintf(stdout, "glitchbefore counter[%d] %ld, pointsleft[%d] %ld\n", i,
               (*trigBeforeCount)[i], i, (*pointsLeft)[i]);
@@ -3266,10 +3267,11 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
               }
             }
+            /* Only nodes holding a sample take a row. */
+            row++;
           }
           (*datasets)[i].Node->hasdata = 0;
           (*datasets)[i].Node = (*datasets)[i].Node->next;
-          row++;
         } while ((*datasets)[i].Node != glitchNode[i]->next);
         if (!(*disconnected)[i]) {
           if (!SDDS_DisconnectFile((*datasets)[i].dataset))
@@ -3395,6 +3397,29 @@ void rc_interrupt_handler(void) {
 #endif
     ca_task_exit();
   }
+}
+
+/* Keep the same heartbeat cadence during bulk file operations and large PV
+ * reads as in the acquisition loop. One logger can own thousands of files.
+ */
+static void serviceRunControl(void) {
+  if (sigint)
+    exit(1);
+#ifdef USE_RUNCONTROL
+  static double lastPingTime = 0;
+  double now;
+
+  if (!rcParam.PV)
+    return;
+  now = getTimeInSecs();
+  if (now >= lastPingTime && now - lastPingTime < rcParam.pingInterval)
+    return;
+  if (runControlPingWhileSleep(0)) {
+    fprintf(stderr, "Problem pinging the run control record during data/file processing.\n");
+    exit(1);
+  }
+  lastPingTime = getTimeInSecs();
+#endif
 }
 
 #ifdef USE_RUNCONTROL

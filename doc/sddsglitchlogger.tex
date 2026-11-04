@@ -4,6 +4,11 @@
 \verb+sddsglitchlogger+ reads values of process variables and writes them to a file at a specified time interval when a trigger occurs.
 An input file defines the process variables to be monitored and/or the trigger parameters.
 An trigger file defines the the process variables that act as triggers.
+Daily output files are rotated when the local calendar date changes; the logger
+continues running with its existing Channel Access connections and circular buffers.
+A capture in progress at midnight is completed in the new daily file, retaining
+its original trigger time and before/after samples. A daylight-saving fallback
+within the same date does not rotate files.
 \item \textbf{examples:}
 The position readbacks of PMs in linac are monitored with the command below.
 \begin{verbatim}
