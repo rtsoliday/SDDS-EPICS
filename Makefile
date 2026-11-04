@@ -70,6 +70,8 @@ ifeq ($(OS), Windows)
 	SDDS_EPICS_BIN_DIR="$(SDDS_EPICS_TEST_BIN)" \
 	SDDS_BIN_DIR="$(SDDS_TEST_BIN)"
 endif
+# Use the same Base for test IOCs as for compilation, including auto-detection.
+TEST_ENV += EPICS_BASE="$(EPICS_BASE)" EPICS_HOST_ARCH="$(EPICS_HOST_ARCH)"
 TEST_ENV += SDDS_EPICS_TEST_BIN_DIRS="$(SDDS_EPICS_TEST_BIN_DIRS)"
 
 .PHONY: all $(DIRS) clean distclean test test-binaries

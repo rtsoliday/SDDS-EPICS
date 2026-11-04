@@ -220,8 +220,12 @@ def test_softioc_dynamic_add_skips_unreadable_legacy_master_registry(tmp_path: P
       deadline = time.monotonic() + 8
       while time.monotonic() < deadline:
         assert process.poll() is None, errors.read_text()
-        result = _invoke([str(_executable("cavget")), f"-list={prefix}initial",
-                          "-pendIoTime=0.2"], environment, timeout=2)
+        # A slow connection probe must not bypass the overall readiness deadline.
+        try:
+          result = _invoke([str(_executable("cavget")), f"-list={prefix}initial",
+                            "-pendIoTime=0.2"], environment, timeout=2)
+        except subprocess.TimeoutExpired:
+          continue
         if result.returncode == 0 and result.stdout.strip() == "0":
           break
         time.sleep(0.05)
@@ -240,8 +244,11 @@ def test_softioc_dynamic_add_skips_unreadable_legacy_master_registry(tmp_path: P
       deadline = time.monotonic() + 10
       while time.monotonic() < deadline:
         assert process.poll() is None, errors.read_text()
-        added = _invoke([str(_executable("cavget")), f"-list={prefix}additional",
-                         "-pendIoTime=0.2"], environment, timeout=2)
+        try:
+          added = _invoke([str(_executable("cavget")), f"-list={prefix}additional",
+                           "-pendIoTime=0.2"], environment, timeout=2)
+        except subprocess.TimeoutExpired:
+          continue
         if added.returncode == 0 and added.stdout.strip() == "0":
           break
         time.sleep(0.1)

@@ -119,12 +119,18 @@ when run by `make test`). `getinjectiontrajectory`, `makeboosterbump`, and
 The integration tests start temporary local CA servers and log-daemon
 processes, use dynamically selected loopback ports, and clean them up
 afterward. The host must therefore permit local UDP and TCP socket use.
+The selected `EPICS_BASE` and `EPICS_HOST_ARCH` are passed to pytest so native
+PVA and reconnect tests use the same Base as the build. Those tests are skipped
+if that Base does not provide `softIocPVA`.
 
 To rerun pytest without rebuilding first:
 
 ```sh
 python3 -m pytest tests
 ```
+
+For direct pytest runs, set `EPICS_BASE` (and `EPICS_HOST_ARCH` when needed) to
+enable the native PVA and reconnect tests.
 
 An unavailable optional `sddspcas` executable is reported as a skipped test,
 not a test failure.

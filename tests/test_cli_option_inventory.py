@@ -83,6 +83,9 @@ LEGACY_UNBUILT_SDDS_EPICS_PROGRAMS = {
   "srinitvector",
 }
 
+# Native unit checks are built by test-programs, rather than installed as CLIs.
+UNIT_TEST_SDDS_EPICS_PROGRAMS = {"pvaWaveformTest"}
+
 
 def _source_for(program: str) -> Path:
   directory = "oagca" if program in OAGCA_PROGRAMS else "SDDSepics"
@@ -214,6 +217,7 @@ def test_every_standalone_program_is_classified() -> None:
 
   assert _program_sources(REPOSITORY_ROOT / "SDDSepics") == (
     SDDS_EPICS_PROGRAMS | {"sddsbcontrol"} | LEGACY_UNBUILT_SDDS_EPICS_PROGRAMS
+    | UNIT_TEST_SDDS_EPICS_PROGRAMS
   )
   assert _program_sources(REPOSITORY_ROOT / "oagca") == OAGCA_PROGRAMS
   assert _program_sources(REPOSITORY_ROOT / "logDaemon") == {
