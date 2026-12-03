@@ -420,7 +420,7 @@ static char *USAGE3 = "                   e. TransitionDirection (short) --- \n\
                       0       ignore glitch-based triggers for this PV \n\
                       >0      absolute glitch level \n\
                      <0      -1*(fractional glitch level) \n\
-                   h. GlitchBaselineSamples (short) --- number of samples to average to \n\
+                   h. GlitchBaselineSamples (long) --- number of samples to average to \n\
                       get the baseline value for glitch determination. \n\
                       A glitch occurs when newReading is different from the baseline \n\
                         by more than GlitchThreshold or (if GlitchThreshold<0) by  \n\
@@ -1999,7 +1999,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"MajorAlarm\".\n");
+      printf("Something wrong with parameter \"MajorAlarm\".\n");
       exit(1);
       break;
     }
@@ -2013,7 +2013,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"MinorAlarm\".\n");
+      printf("Something wrong with parameter \"MinorAlarm\".\n");
       exit(1);
       break;
     }
@@ -2027,7 +2027,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"NoAlarm\".\n");
+      printf("Something wrong with parameter \"NoAlarm\".\n");
       exit(1);
       break;
     }
@@ -2040,7 +2040,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"TransitionThreshold\".\n");
+      printf("Something wrong with parameter \"TransitionThreshold\".\n");
       exit(1);
       break;
     }
@@ -2053,7 +2053,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"TransitionDirection\".\n");
+      printf("Something wrong with parameter \"TransitionDirection\".\n");
       exit(1);
       break;
     }
@@ -2066,7 +2066,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"GlitchThreshold\".\n");
+      printf("Something wrong with parameter \"GlitchThreshold\".\n");
       exit(1);
       break;
     }
@@ -2079,7 +2079,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"GlitchBaselineSamples\".\n");
+      printf("Something wrong with parameter \"GlitchBaselineSamples\".\n");
       exit(1);
       break;
     }
@@ -2092,7 +2092,7 @@ long getGlitchLoggerData(DATASETS **datasets, long *numDatasets, GLITCH_REQUEST 
     case SDDS_CHECK_WRONGTYPE:
     case SDDS_CHECK_WRONGUNITS:
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      printf("Something wrong with column \"GlitchBaselineAutoReset\".\n");
+      printf("Something wrong with parameter \"GlitchBaselineAutoReset\".\n");
       exit(1);
       break;
     }
