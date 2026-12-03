@@ -469,6 +469,15 @@ Link date: "__DATE__
     return (1);
   }
 
+  sdds2dfeedforward_setupData(&sdds2dfeedforwardGlobal->feedforwardData, &loopParam,
+                              &sdds2dfeedforwardGlobal->testConditions, &sdds2dfeedforwardGlobal->readback1Data,
+                              &sdds2dfeedforwardGlobal->readback2Data,
+                              &sdds2dfeedforwardGlobal->actuatorData, &sdds2dfeedforwardGlobal->enablePVData);
+  if (!sdds2dfeedforwardGlobal->feedforwardData.file) {
+    fprintf(stderr, "input filename not given");
+    return (1);
+  }
+
 #ifdef USE_RUNCONTROL
   if (sdds2dfeedforwardGlobal->rcParam.PV) {
     sdds2dfeedforwardGlobal->rcParam.handle[0] = (char)0;
@@ -487,18 +496,11 @@ Link date: "__DATE__
         fprintf(stderr, "Another application instance is using the same runcontrol record,\n\tor has the same description string,\n\tor the runcontrol record has not been cleared from previous use.\n");
       return (1);
     }
+    if (loopParam.verbose)
+      fprintf(stderr, "Connected to run control record %s\n", sdds2dfeedforwardGlobal->rcParam.PV);
   }
 #endif
 
-  sdds2dfeedforward_setupData(&sdds2dfeedforwardGlobal->feedforwardData, &loopParam,
-                              &sdds2dfeedforwardGlobal->testConditions, &sdds2dfeedforwardGlobal->readback1Data,
-                              &sdds2dfeedforwardGlobal->readback2Data,
-                              &sdds2dfeedforwardGlobal->actuatorData, &sdds2dfeedforwardGlobal->enablePVData);
-
-  if (!sdds2dfeedforwardGlobal->feedforwardData.file) {
-    fprintf(stderr, "input filename not given");
-    return (1);
-  }
   if (aveParam.n > 1) {
     if (loopParam.interval < (aveParam.n - 1) * aveParam.interval) {
       fprintf(stderr, "Time interval between corrections (%e) is too short for the averaging requested (%ldx%e).\n", loopParam.interval, (aveParam.n - 1), aveParam.interval);
@@ -507,6 +509,7 @@ Link date: "__DATE__
     loopParam.interval -= (aveParam.n - 1) * aveParam.interval;
   }
 
+#if 0
 #ifdef USE_LOGDAEMON
 #  ifdef USE_RUNCONTROL
   sdds2dfeedforwardGlobal->useLogDaemon = 0;
@@ -536,9 +539,12 @@ Link date: "__DATE__
       break;
     }
   }
+  if (loopParam.verbose)
+    fprintf(stderr, "Opened connection to log Daemon\n");
 #  endif
 #endif
-
+#endif
+  
   getTimeBreakdown(&startTime, NULL, &startHour, NULL, NULL, NULL, &timeStamp);
   if (loopParam.verbose) {
     backoffParam.level = 1;
