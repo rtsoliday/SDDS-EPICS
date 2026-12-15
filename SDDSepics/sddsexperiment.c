@@ -186,6 +186,7 @@ void do_experiment(EXECUTESPEC *Execute, VARIABLE_DATA *Variable, long Variables
                    SYSTEMCALL_DATA *SystemCall, long SystemCalls, const char *inputfile, char *comment,
                    long flags, double pendIOtime, char *scalarFile);
 void check_knob_settings(KNOB *knob, double tolerance, long temps, double pendIOtime);
+double clampKnobValue(KNOB *knob, long ik, double value);
 void set_variable_values(COUNTER *counter, long counters, long flags, long allowed_timeout_errors,
                          long counter_rolled_over, double pendIOtime);
 void reset_initial_variable_values(COUNTER *counter, long counters, long flags, double pendIOtime);
@@ -1818,20 +1819,10 @@ void set_variable_values(COUNTER *counter, long counters, long flags, long allow
 	      if (counter[i].VariableData[j]->VariableSpec.is_knob) {
 		/*setting knob pvs*/
 		for (ik=0; ik<counter[i].VariableData[j]->knob.PVs; ik++) {
-		  counter[i].VariableData[j]->knob.value[ik] = counter[i].VariableData[j]->knob.initial_value[ik] +
-		    counter[i].VariableData[j]->knob.gain * counter[i].VariableData[j]->set_value * counter[i].VariableData[j]->knob.weight[ik];
-		  if (counter[i].VariableData[j]->knob.lower_limit && counter[i].VariableData[j]->knob.value[ik]<counter[i].VariableData[j]->knob.lower_limit[ik]) {
-#ifdef DEBUG
-		    fprintf(FPINFO, "%s exceeds its lower limit, set it to the lower limit\n", counter[i].VariableData[j]->knob.ControlName[ik]);
-#endif
-		    counter[i].VariableData[j]->knob.value[ik] = counter[i].VariableData[j]->knob.lower_limit[ik];
-		  }
-		  if (counter[i].VariableData[j]->knob.upper_limit && counter[i].VariableData[j]->knob.value[ik]>counter[i].VariableData[j]->knob.upper_limit[ik]) {
-#ifdef DEBUG
-		    fprintf(FPINFO, "%s exceeds its upper limit, set it to the upper limit\n", counter[i].VariableData[j]->knob.ContorlName[ik]);
-#endif
-		    counter[i].VariableData[j]->knob.value[ik] = counter[i].VariableData[j]->knob.upper_limit[ik];
-		  }
+		  counter[i].VariableData[j]->knob.value[ik] =
+		    clampKnobValue(&(counter[i].VariableData[j]->knob), ik,
+				   counter[i].VariableData[j]->knob.initial_value[ik] +
+				   counter[i].VariableData[j]->knob.gain * counter[i].VariableData[j]->set_value * counter[i].VariableData[j]->knob.weight[ik]);
 		  if (flags & FL_VERBOSE) {
 		    fprintf(FPINFO, "Doing ca put for knob PVs: setting %s to %e\n",
 			    counter[i].VariableData[j]->knob.ControlName[ik],
@@ -2464,9 +2455,10 @@ void setupForInitialRamping(COUNTER *counter, long counters, unsigned flags, dou
         value += counter[i].VariableData[j]->original_value;
       if (counter[i].VariableData[j]->VariableSpec.is_knob) {
 	for (k=0; k<counter[i].VariableData[j]->knob.PVs;k++) {
-	  value1 = value * counter[i].VariableData[j]->knob.gain * counter[i].VariableData[j]->knob.weight[k];
-	  if (counter[i].VariableData[j]->VariableSpec.relative_to_original)
-	    value1 += counter[i].VariableData[j]->knob.initial_value[k];
+	  /* knob PVs are always set relative to their original values, consistent with the main stepping loop */
+	  value1 = clampKnobValue(&(counter[i].VariableData[j]->knob), k,
+				  counter[i].VariableData[j]->knob.initial_value[k] +
+				  value * counter[i].VariableData[j]->knob.gain * counter[i].VariableData[j]->knob.weight[k]);
 	  addRampPV(counter[i].VariableData[j]->knob.ControlName[k],
 		    value1, 0, counter[i].VariableData[j]->knob.PVchid[k], pendIOtime);
 	}
@@ -2832,27 +2824,65 @@ void read_knob_file(VARIABLE_DATA *variable, VARIABLESPEC *NewVariable, double p
   }
 }
 
+/**
+ * @brief Clamps a knob PV value to the PV's LowerLimit/UpperLimit, if the knob file provides them.
+ *
+ * @param knob  Knob definition.
+ * @param ik    Index of the PV within the knob.
+ * @param value Proposed setpoint for the PV.
+ * @return The setpoint limited to the allowed range.
+ */
+double clampKnobValue(KNOB *knob, long ik, double value) {
+  if (knob->lower_limit && value < knob->lower_limit[ik]) {
+#ifdef DEBUG
+    fprintf(FPINFO, "%s exceeds its lower limit, set it to the lower limit\n", knob->ControlName[ik]);
+#endif
+    value = knob->lower_limit[ik];
+  }
+  if (knob->upper_limit && value > knob->upper_limit[ik]) {
+#ifdef DEBUG
+    fprintf(FPINFO, "%s exceeds its upper limit, set it to the upper limit\n", knob->ControlName[ik]);
+#endif
+    value = knob->upper_limit[ik];
+  }
+  return value;
+}
+
+/**
+ * @brief Verifies that every PV of a knob reaches its setpoint, using the knob's ReadbackName PVs.
+ *
+ * All readbacks are read on each attempt. If the attempts are exhausted, each PV that is out of
+ * tolerance or whose readback could not be obtained is reported, and the program exits.
+ *
+ * @param knob       Knob definition, with setpoints in knob->value.
+ * @param tolerance  Allowed difference between setpoint and readback.
+ * @param attempts   Number of times to read the readbacks.
+ * @param pendIOtime Channel Access pend time in seconds.
+ */
 void check_knob_settings(KNOB *knob,  double tolerance, long attempts, double pendIOtime) {
   double *readback=NULL;
+  short *readOK=NULL;
   long i, k, done;
   if (!knob->ReadbackName)
     return;
-  readback = malloc(sizeof(double)*knob->PVs);
+  readback = calloc(knob->PVs, sizeof(*readback));
+  readOK = calloc(knob->PVs, sizeof(*readOK));
   for (k=0; k<attempts; k++)  {
     done = 1;
     for (i=0; i<knob->PVs; i++) {
-      if (ca_get(DBR_DOUBLE, knob->RBPVchid[i], &readback[i])!=ECA_NORMAL) {
-	done=0;
-	break;
-      }
-      if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
-	done=0;
-	break;
-      }
-      if (!within_tolerance(readback[i], knob->value[i], tolerance)) {
-	done=0;
-	break;
-      }
+      readOK[i] = ca_get(DBR_DOUBLE, knob->RBPVchid[i], &readback[i]) == ECA_NORMAL;
+      if (!readOK[i])
+        done = 0;
+    }
+    if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
+      /* we can't tell which gets completed */
+      for (i=0; i<knob->PVs; i++)
+        readOK[i] = 0;
+      done = 0;
+    }
+    for (i=0; i<knob->PVs; i++) {
+      if (readOK[i] && !within_tolerance(readback[i], knob->value[i], tolerance))
+        done = 0;
     }
     if (done)
       break;
@@ -2860,11 +2890,15 @@ void check_knob_settings(KNOB *knob,  double tolerance, long attempts, double pe
   if (k==attempts) {
     fprintf(stderr, "Some PVs in knob %s did not go to setpoint within specified tolerance in allotted time\n", knob->knobName);
     for (i=0; i<knob->PVs; i++) {
-      if (!within_tolerance(readback[i], knob->value[i], tolerance)) {
-	fprintf(stderr, "PV %s setpoint was %e, readback was %e \n", knob->ControlName[i],  knob->value[i], readback[i]);
-      }
+      if (!readOK[i])
+        fprintf(stderr, "PV %s setpoint was %e, readback %s could not be read\n", knob->ControlName[i], knob->value[i], knob->ReadbackName[i]);
+      else if (!within_tolerance(readback[i], knob->value[i], tolerance))
+        fprintf(stderr, "PV %s setpoint was %e, readback was %e \n", knob->ControlName[i],  knob->value[i], readback[i]);
     }
     free(readback);
+    free(readOK);
     exit(1);
   }
+  free(readback);
+  free(readOK);
 }
