@@ -318,6 +318,7 @@ typedef struct datanode {
   unsigned short hasdata;
   long step; /* fixed columns*/
   double ElapsedTime, EpochTime, TimeOfDay, DayOfMonth;
+  int32_t CAerrors; /* number of values that could not be read */
   double **values;
   long *elements;
   struct datanode *next;
@@ -338,6 +339,7 @@ typedef struct
   long *elements;
   double TriggerTime;
   long *ReadbackIndex, alarmIndex, glitchIndex, trigIndex;
+  long CAerrors; /* of the last reading */
   DATANODE *firstNode, *Node;
   chid *chid;
 } DATASETS;
@@ -1723,8 +1725,8 @@ int main(int argc, char **argv) {
         if (readCAvalues) {
           for (i = 0; i < numDatasets; i++) {
             serviceRunControl();
-            CAerrors += ReadCAValues(datasets[i].ControlName, NULL, NULL, datasets[i].values, datasets[i].elements,
-                                     datasets[i].variables, datasets[i].chid, pendIOtime);
+            datasets[i].CAerrors = ReadCAValues(datasets[i].ControlName, NULL, NULL, datasets[i].values, datasets[i].elements,
+                                                datasets[i].variables, datasets[i].chid, pendIOtime);
           }
           /* write values to node,i.e, store data in buffer */
           for (i = 0; i < numDatasets; i++) {
@@ -1733,6 +1735,7 @@ int main(int argc, char **argv) {
             datasets[i].Node->EpochTime = EpochTime;
             datasets[i].Node->TimeOfDay = TimeOfDay;
             datasets[i].Node->DayOfMonth = DayOfMonth;
+            datasets[i].Node->CAerrors = datasets[i].CAerrors;
             for (j = 0; j < datasets[i].variables; j++) {
               for (k = 0; k < datasets[i].elements[j]; k++) {
                 datasets[i].Node->values[j][k] = datasets[i].values[j][k];
@@ -3047,7 +3050,7 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
                               char *TimeStamp, long verbose, long row, long lastConditionsFailed) {
   int i, a = 0, t = 0, g = 0, j, useArrays, index;
   char *PageTimeStamp;
-  long caErrors = 0, executes = 0;
+  long executes = 0;
   char **executeScript = NULL;
 
   for (i = 0; i < numDatasets; i++) {
@@ -3240,7 +3243,8 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
                                    "Step", (*datasets)[i].Node->step,
                                    "Time", (*datasets)[i].Node->EpochTime,
                                    "TimeOfDay", (*datasets)[i].Node->TimeOfDay,
-                                   "DayOfMonth", (*datasets)[i].Node->DayOfMonth, NULL))
+                                   "DayOfMonth", (*datasets)[i].Node->DayOfMonth,
+                                   "CAerrors", (*datasets)[i].Node->CAerrors, NULL))
               /* terminate with NULL if SDDS_BY_NAME or with -1 if SDDS_BY_INDEX */
               SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             useArrays = 0;
@@ -3263,7 +3267,7 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
                   (!SDDS_AppendToArrayVararg((*datasets)[i].dataset, "Time", SDDS_CONTIGUOUS_DATA, &((*datasets)[i].Node->EpochTime), 1, row + 1)) ||
                   (!SDDS_AppendToArrayVararg((*datasets)[i].dataset, "TimeOfDay", SDDS_CONTIGUOUS_DATA, &((*datasets)[i].Node->TimeOfDay), 1, row + 1)) ||
                   (!SDDS_AppendToArrayVararg((*datasets)[i].dataset, "DayOfMonth", SDDS_CONTIGUOUS_DATA, &((*datasets)[i].Node->DayOfMonth), 1, row + 1)) ||
-                  (!SDDS_AppendToArrayVararg((*datasets)[i].dataset, "CAerrors", SDDS_CONTIGUOUS_DATA, &(caErrors), 1, row + 1))) {
+                  (!SDDS_AppendToArrayVararg((*datasets)[i].dataset, "CAerrors", SDDS_CONTIGUOUS_DATA, &((*datasets)[i].Node->CAerrors), 1, row + 1))) {
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
               }
             }
@@ -3283,16 +3287,22 @@ void CheckTriggerAndFlushData(DATASETS **datasets, long numDatasets, long **trig
         (*trigBeforeCount)[i] = 0;
         (*pointsLeft)[i] = glitchAfter;
         (*datasets)[i].Node = glitchNode[i]->next;
-        if ((*datasets)[i].triggerMode & TRIGGER) {
-          (*triggerRequest)[t].triggerArmed = 1;
-          (*triggerRequest)[t].trigStep = 0;
+        /* Arm all triggers of this file. Several may have fired together or while the samples
+           after the trigger were taken, and trigIndex and glitchIndex name only one of them. */
+        for (t = 0; t < triggerChannels; t++) {
+          if ((*triggerRequest)[t].dataIndex == i) {
+            (*triggerRequest)[t].triggerArmed = 1;
+            (*triggerRequest)[t].trigStep = 0;
+          }
         }
         if ((*datasets)[i].triggerMode & ALARMTRIGGER) {
-          (*alarmTrigRequest)[a].trigStep = 0;
+          (*alarmTrigRequest)[(*datasets)[i].alarmIndex].trigStep = 0;
         }
-        if ((*datasets)[i].triggerMode & GLITCHTRIGGER) {
-          (*glitchRequest)[g].trigStep = 0;
-          (*glitchRequest)[g].glitchArmed = 1;
+        for (g = 0; g < glitchChannels; g++) {
+          if ((*glitchRequest)[g].dataIndex == i) {
+            (*glitchRequest)[g].trigStep = 0;
+            (*glitchRequest)[g].glitchArmed = 1;
+          }
         }
         (*datasets)[i].triggerMode = 0;
       }
@@ -3342,6 +3352,7 @@ long ReadCAValues(char **deviceName, char **readMessage,
   }
   for (i = 0; i < n; i++) {
     if (ca_state(cid[i]) == cs_conn) {
+      MarkArrayUnread(value[i], sizeof(**value) * elements[i]);
       if (ca_array_get(DBR_DOUBLE, elements[i], cid[i], value[i]) != ECA_NORMAL) {
         for (j = 0; j < elements[i]; j++)
           value[i][j] = 0;
@@ -3350,12 +3361,22 @@ long ReadCAValues(char **deviceName, char **readMessage,
       }
     } else {
       /*fprintf(stderr, "PV %s is not connected\n", deviceName[i]);*/
-      value[i][0] = 0;
+      for (j = 0; j < elements[i]; j++)
+        value[i][j] = 0;
       caErrors++;
     }
   }
   if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
     fprintf(stderr, "error: problem reading some channels\n");
+  }
+  /* without this the values of the last step would be taken for new ones */
+  for (i = 0; i < n; i++) {
+    if (ArrayIsUnread(value[i], sizeof(**value) * elements[i])) {
+      fprintf(stderr, "error: no reply from %s\n", deviceName[i]);
+      for (j = 0; j < elements[i]; j++)
+        value[i][j] = 0;
+      caErrors++;
+    }
   }
 
   if (scaleFactor)

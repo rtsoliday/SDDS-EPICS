@@ -91,7 +91,8 @@ Time columns and other miscellaneous columns are defined:
     \item {\tt DayOfMonth} --- Float column of system time in units of days.
         The day does not wrap around at the month boundary.
     \item {\tt Step} --- Long column for step number.
-    \item {\tt CAerrors} --- Long column for number of channel access errors at each reading step.
+    \item {\tt CAerrors} --- Long column for number of channel access errors in the samples that
+        were skipped with {\tt -oncaerror=skip}.
   \end{itemize}
 
 Many time-related parameters are defined in the output file:
@@ -132,7 +133,7 @@ Many time-related parameters are defined in the output file:
   \item {\tt -precision=\{single|double\}} --- Select the data type for statistics columns.
   \item {\tt -updateInterval=<integer>} --- Number of sample sets between each output file update (default 1).
   \item {\tt -watchInput} --- Reload the input file if it changes.
-  \item {\tt -oncaerror=\{repeat|skip|exit\}} --- Action on channel access errors: \verb+repeat+ uses zero and continues (default), \verb+skip+ drops the row, and \verb+exit+ terminates.
+  \item {\tt -oncaerror=\{repeat|skip|exit\}} --- Action on channel access errors: \verb+repeat+ takes the sample again (default), \verb+skip+ leaves the sample out of the statistics, and \verb+exit+ terminates. With \verb+skip+, a row is written only if at least two samples were read.
   \item {\tt -comment=<parameterName>,<text>} --- Add a parameter and text comment to the output file.
   \item {\tt -conditions=<filename>,\{allMustPass|oneMustPass\}[,touchOutput][,retakeStep]} --- Take data only when specified PV limits are satisfied.
   \item {\tt -getUnits=\{force|ifBlank|ifNoneGiven\}} --- Obtain units from EPICS. Qualifiers control when retrieved units override file data.

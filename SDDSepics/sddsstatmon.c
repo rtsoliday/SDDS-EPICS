@@ -300,6 +300,8 @@ int main(int argc, char **argv) {
   long Precision;
   char *precision_string, *oncaerror;
   long TimeUnits, oncaerrorindex, CAerrors = 0;
+  long rowCAerrors; /* CA errors in the samples that were skipped for the row */
+  long samplesRead; /* number of samples in the statistics, without those skipped for CA errors */
   long statIndex=5, istat, sample, index;
   long **ReadbackIndex;
   STAT_DATA *statistic = NULL;
@@ -902,6 +904,7 @@ int main(int argc, char **argv) {
         exit(0);
       }
     }
+    rowCAerrors = samplesRead = 0;
     for (sample = 0; sample < samplesPerStat; sample++) {
       if (enforceTimeLimit) {
         if (datastrobeOutputPresent) {
@@ -978,6 +981,8 @@ int main(int argc, char **argv) {
       }
       if ((CAerrors = ReadScalarValues(DeviceNames, ReadMessages, ScaleFactors,
                                        value, n_variables, DeviceCHID, pendIOtime)) != 0) {
+        if (oncaerrorindex == ONCAERROR_SKIP)
+          rowCAerrors += CAerrors;
         switch (oncaerrorindex) {
         case ONCAERROR_REPEAT:
           sample--;
@@ -1004,7 +1009,7 @@ int main(int argc, char **argv) {
           break;
         }
       }
-      accumulateStatistics(statistic, sample, value, n_variables);
+      accumulateStatistics(statistic, samplesRead++, value, n_variables);
       if (datastrobeSamplePresent) {
         while (!datastrobeSample.triggered) {
           oag_ca_pend_event(.01, &sigint);
@@ -1024,7 +1029,20 @@ int main(int argc, char **argv) {
         }
       }
     }
-    if (sample) {
+    if (sample && rowCAerrors && samplesRead < 2) {
+      /* too few samples were read for statistics */
+      if (verbose) {
+        printf("Step %ld---read errors, row not written\n", Step);
+        fflush(stdout);
+      }
+      if (SDDSFlushNeeded) {
+        if (!SDDS_UpdatePage(&output_page, FLUSH_TABLE))
+          SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
+        SDDSFlushNeeded = 0;
+      }
+      /* the next step uses this row */
+      outputRow--;
+    } else if (sample) {
       if (!reduceStatistics(statistic, n_variables))
         bomb("unable to reduce statistics", NULL);
 
@@ -1052,7 +1070,7 @@ int main(int argc, char **argv) {
       }
       if (!SDDS_SetRowValues(&output_page, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow, "Step", Step,
                              "Time", EpochTime, "TimeOfDay", (float)TimeOfDay,
-                             "DayOfMonth", (float)DayOfMonth, "CAerrors", CAerrors, NULL))
+                             "DayOfMonth", (float)DayOfMonth, "CAerrors", rowCAerrors, NULL))
         SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
 
       if (SetStatValues(&output_page, outputRow, statIndex, statistic, n_variables,

@@ -252,7 +252,9 @@ typedef struct
   char *inhibit_name;
   char *inhibit_provider;
   double inhibit_waittime;
-  double *averagedValues;
+  double *averagedValues; /* sums of the samples since the last row. NULL if nothing is averaged */
+  long *averagedSamples;  /* number of samples in each sum */
+  long averagedErrors;    /* number of values that were missing in these samples */
   int32_t step;
   double StartTime, StartDay, StartHour, StartJulianDay, StartMonth, StartYear;
   char *TimeStamp;
@@ -876,6 +878,7 @@ int main(int argc, char *argv[]) {
           if (logger.verbose) {
             fprintf(stdout, "Skipping due to connection error.\n");
           }
+          logger.averagedErrors += pva.numNotConnected;
           continue;
         }
       }
@@ -910,7 +913,7 @@ int main(int argc, char *argv[]) {
     }
 
     //Average the data if needed
-    if ((logger.logInterval > 1) && (logger.average != NULL) && (logger.onePv_OutputDirectory == NULL)) {
+    if (logger.averagedValues != NULL) {
       AverageData(&pva, &logger); //FIX THIS for enum values
     }
 
@@ -1594,6 +1597,23 @@ void StoreDataIntoCircularBuffers(PVA_OVERALL *pva, LOGGER_DATA *logger) {
   }
 }
 
+/**
+ * @brief Returns true if the PV is connected, has the expected type and has sent a value.
+ */
+static bool HasReading(PVA_OVERALL *pva, LOGGER_DATA *logger, long j) {
+  return pva->isConnected[j] && logger->verifiedType[j] &&
+         ((logger->monitor == false) || (pva->pvaData[j].numMonitorReadings > 0));
+}
+
+/**
+ * @brief Returns true if the rows hold averages for this PV.
+ */
+static bool IsAveraged(LOGGER_DATA *logger, long j) {
+  return (logger->averagedValues != NULL) && logger->scalarsAsColumns && logger->expectNumeric[j] &&
+         (logger->expectScalar[j] || logger->treatScalarArrayAsScalar[j]) &&
+         ((logger->average[j] == 'y') || (logger->average[j] == 'Y'));
+}
+
 long WriteAccessoryData(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
   int32_t result;
   long n;
@@ -1619,7 +1639,7 @@ long WriteAccessoryData(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *l
     if (logger->scalarsAsColumns) {
       if (logger->onePv_OutputDirectory == NULL) {
         result = SDDS_SetRowValues(sdds, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE, logger->outputRow[n],
-                                   logger->caErrorsIndex, pva->numNotConnected, -1);
+                                   logger->caErrorsIndex, logger->averagedValues ? logger->averagedErrors : pva->numNotConnected, -1);
       } else if (pva->isConnected[n]) {
         result = SDDS_SetRowValues(sdds, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE, logger->outputRow[n],
                                    logger->caErrorsIndex, 0, -1);
@@ -1904,7 +1924,14 @@ long WriteData(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
         }
       }
 
-      if ((pva->isConnected[j]) && (logger->verifiedType[j]) && ((logger->monitor == false) || (pva->pvaData[j].numMonitorReadings > 0))) {
+      if (IsAveraged(logger, j)) {
+        // The PV may be missing now and still have been read for some of the samples
+        value = logger->averagedSamples[j] ? logger->averagedValues[j] / logger->averagedSamples[j] : 0;
+        if (SetNumericRowValue(sdds, logger->outputRow[n], logger->elementIndex[j], logger->storageType[j], value) == 0) {
+          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+          return (1);
+        }
+      } else if (HasReading(pva, logger, j)) {
         if (logger->expectScalar[j] || logger->treatScalarArrayAsScalar[j]) {
           // For treatScalarArrayAsScalar, determine the element index to use
           int32_t elemIdx = 0;
@@ -1915,24 +1942,20 @@ long WriteData(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
           bool elemInRange = (elementsAvail > 0) && (elemIdx >= 0) && (elemIdx < elementsAvail);
           if (logger->scalarsAsColumns) {
             if (logger->expectNumeric[j]) {
-              if ((logger->logInterval > 1) && (logger->average) && ((logger->average[j] == 'y') || (logger->average[j] == 'Y'))) {
-                value = logger->averagedValues[j];
-              } else {
-                value = 0;
-                if (elemInRange) {
-                  if (logger->monitor) {
-                    if (pva->pvaData[j].monitorData && pva->pvaData[j].monitorData[0].values) {
-                      value = pva->pvaData[j].monitorData[0].values[elemIdx];
-                    }
-                  } else {
-                    if (pva->pvaData[j].getData && pva->pvaData[j].getData[0].values) {
-                      value = pva->pvaData[j].getData[0].values[elemIdx];
-                    }
+              value = 0;
+              if (elemInRange) {
+                if (logger->monitor) {
+                  if (pva->pvaData[j].monitorData && pva->pvaData[j].monitorData[0].values) {
+                    value = pva->pvaData[j].monitorData[0].values[elemIdx];
+                  }
+                } else {
+                  if (pva->pvaData[j].getData && pva->pvaData[j].getData[0].values) {
+                    value = pva->pvaData[j].getData[0].values[elemIdx];
                   }
                 }
-                if (logger->scaleFactor) {
-                  value *= logger->scaleFactor[j];
-                }
+              }
+              if (logger->scaleFactor) {
+                value *= logger->scaleFactor[j];
               }
               result = SetNumericRowValue(sdds, logger->outputRow[n], logger->elementIndex[j], logger->storageType[j], value);
             } else {
@@ -2096,80 +2119,61 @@ long WriteData(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
       logger->outputRow[n]++;
     }
   }
-  if ((logger->logInterval > 1) && (logger->average != NULL)) {
+  if (logger->averagedValues != NULL) {
     for (j = 0; j < pva->numPVs; j++) {
       logger->averagedValues[j] = 0;
+      logger->averagedSamples[j] = 0;
     }
+    logger->averagedErrors = 0;
   }
   return (0);
 }
 
+/**
+ * @brief Adds the latest reading of all PVs to the averages for the next row.
+ *
+ * Only PVs with 'y' in the Average column are averaged. Readings that are missing
+ * are counted in averagedErrors and left out of the average.
+ */
 void AverageData(PVA_OVERALL *pva, LOGGER_DATA *logger) {
-  long j;
-  double value;
+  long j, elementsAvail, elemIdx;
+  double value, *values;
 
   for (j = 0; j < pva->numPVs; j++) {
-    if ((pva->isConnected[j]) && ((logger->monitor == false) || (pva->pvaData[j].numMonitorReadings > 0))) {
-      switch (pva->pvaData[j].fieldType) {
-      case epics::pvData::scalar: {
-        if (logger->scalarsAsColumns) {
-          if (logger->expectNumeric[j]) {
-            if ((logger->average[j] == 'y') || (logger->average[j] == 'Y')) {
-              value = logger->monitor ? pva->pvaData[j].monitorData[0].values[0] : pva->pvaData[j].getData[0].values[0];
-              value = value / logger->logInterval;
-              if (logger->scaleFactor) {
-                value *= logger->scaleFactor[j];
-              }
-              logger->averagedValues[j] += value;
-            }
-          }
-        }
-        break;
+    if (!HasReading(pva, logger, j)) {
+      logger->averagedErrors++;
+      continue;
+    }
+    if (!IsAveraged(logger, j)) {
+      continue;
+    }
+    elemIdx = 0;
+    if (logger->treatScalarArrayAsScalar[j] && (logger->scalarArrayStartIndex != NULL)) {
+      elemIdx = logger->scalarArrayStartIndex[j] - 1;
+    }
+    values = NULL;
+    if (logger->monitor) {
+      elementsAvail = pva->pvaData[j].numMonitorElements;
+      if (pva->pvaData[j].monitorData) {
+        values = pva->pvaData[j].monitorData[0].values;
       }
-      case epics::pvData::scalarArray: {
-        /*
-         * Support averaging for scalarArray PVs that are treated as scalars.
-         * Without this, averagedValues stays 0 and WriteData() outputs 0 for these PVs.
-         */
-        if (logger->treatScalarArrayAsScalar && logger->treatScalarArrayAsScalar[j]) {
-          if (logger->scalarsAsColumns) {
-            if (logger->expectNumeric[j]) {
-              if ((logger->average[j] == 'y') || (logger->average[j] == 'Y')) {
-                int32_t elemIdx = 0;
-                if (logger->scalarArrayStartIndex != NULL) {
-                  elemIdx = logger->scalarArrayStartIndex[j] - 1;
-                }
-                long elementsAvail = logger->monitor ? pva->pvaData[j].numMonitorElements : pva->pvaData[j].numGetElements;
-                bool elemInRange = (elementsAvail > 0) && (elemIdx >= 0) && (elemIdx < elementsAvail);
-                value = 0;
-                if (elemInRange) {
-                  if (logger->monitor) {
-                    if (pva->pvaData[j].monitorData && pva->pvaData[j].monitorData[0].values) {
-                      value = pva->pvaData[j].monitorData[0].values[elemIdx];
-                    }
-                  } else {
-                    if (pva->pvaData[j].getData && pva->pvaData[j].getData[0].values) {
-                      value = pva->pvaData[j].getData[0].values[elemIdx];
-                    }
-                  }
-                }
-                value = value / logger->logInterval;
-                if (logger->scaleFactor) {
-                  value *= logger->scaleFactor[j];
-                }
-                logger->averagedValues[j] += value;
-              }
-            }
-          }
-        }
-        break;
-      }
-      default: {
-      }
+    } else {
+      elementsAvail = pva->pvaData[j].numGetElements;
+      if (pva->pvaData[j].getData) {
+        values = pva->pvaData[j].getData[0].values;
       }
     }
+    if ((values == NULL) || (elemIdx < 0) || (elemIdx >= elementsAvail)) {
+      logger->averagedErrors++;
+      continue;
+    }
+    value = values[elemIdx];
+    if (logger->scaleFactor) {
+      value *= logger->scaleFactor[j];
+    }
+    logger->averagedValues[j] += value;
+    logger->averagedSamples[j]++;
   }
-  return;
 }
 
 #if defined(_WIN32)
@@ -3816,6 +3820,8 @@ void InitializeVariables(LOGGER_DATA *logger) {
   logger->units = NULL;
   logger->average = NULL;
   logger->averagedValues = NULL;
+  logger->averagedSamples = NULL;
+  logger->averagedErrors = 0;
   logger->generations = false;
   logger->dailyFiles = false;
   logger->monthlyFiles = false;
@@ -4376,9 +4382,11 @@ long CheckInputFileValidity(LOGGER_DATA *logger) {
     return (1);
   }
   if ((logger->logInterval > 1) && (logger->average != NULL)) {
-    logger->averagedValues = (double *)malloc(sizeof(double) * logger->pvCount);
-    for (j = 0; j < logger->pvCount; j++) {
-      logger->averagedValues[j] = 0;
+    logger->averagedValues = (double *)calloc(logger->pvCount, sizeof(*logger->averagedValues));
+    logger->averagedSamples = (long *)calloc(logger->pvCount, sizeof(*logger->averagedSamples));
+    if ((logger->averagedValues == NULL) || (logger->averagedSamples == NULL)) {
+      fprintf(stderr, "Error (sddspvalogger): memory allocation failure\n");
+      return (1);
     }
   }
 
@@ -4649,6 +4657,9 @@ void freeLogger(LOGGER_DATA *logger) {
     free(logger->outputPage);
   if (logger->averagedValues) {
     free(logger->averagedValues);
+  }
+  if (logger->averagedSamples) {
+    free(logger->averagedSamples);
   }
   if (logger->controlName != logger->readbackName) {
     if (logger->readbackName) {

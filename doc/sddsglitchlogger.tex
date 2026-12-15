@@ -160,6 +160,8 @@ Time columns and other miscellaneous columns are defined:
         The day does not wrap around at the month boundary.
     \item {\tt Step} --- Long column for step number.
     \item {\tt CAerrors} --- Long column for number of channel access errors at each reading step.
+        A value that could not be read, because the process variable is not connected or its reply
+        did not arrive in time, is logged as zero and counts as an error.
   \end{itemize}
 
 Many time-related parameters are defined in the output file:
@@ -196,6 +198,9 @@ Many time-related parameters are defined in the output file:
                 seconds, minutes, hours, and days. The completion time may be longer, because the time
                 interval in not guaranteed.
   \item {\tt -circularBuffer} --- Set how many samples to keep before and after the triggering event.
+                If another trigger of the same output file fires while the samples after the event are being
+                taken, it does not start a page of its own. All triggers are active again once the
+                page has been written.
   \item {\tt -delay=<steps>} --- Used to delay reading PVs after a glitch or trigger. Useful when
                 waveform PVs act as a circular buffer.
   \item {\tt -holdoffTime} --- Set the number of seconds to wait after a trigger or alarm before

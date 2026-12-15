@@ -80,7 +80,7 @@ Glitch Logger Options:
   \item {\tt -runControlPV=string=<pv>,pingTimeout=<value>} --- integrate with run control.
   \item {\tt -runControlDescription=string=<string>} --- description for the run-control record.
   \item {\tt -verbose} --- print progress messages.
-  \item {\tt -logInterval=<integer-value>} --- average this many samples before writing.
+  \item {\tt -logInterval=<integer-value>} --- average this many samples before writing. Only PVs with \verb|y| in the \verb|Average| column are averaged; for the others the latest sample is written. Samples that could not be read are left out of the average, and zero is written only if there were none. If the input file has an \verb|Average| column, \verb|CAerrors| counts the missing values of all samples since the last row.
   \item {\tt -flushInterval=<integer-value>} --- force a file flush after this many samples. The remaining samples are written when the logger ends, including after SIGINT or SIGTERM, and when it changes to another file.
   \item {\tt -onePvPerFile=<dirName>} --- write each PV to a separate file in the given directory.
   \item {\tt -triggerFile=<filename>} --- read glitch trigger definitions from an SDDS file.

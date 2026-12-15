@@ -69,7 +69,7 @@ Writes values of process variables or devices to a binary SDDS file.
           values of the readback in the output file.
     \item {\tt Average} --- Optional long column.  If value is non-zero the process variable will have
           its average value logged.  Otherwise it will log the most recent value.
-          values of the readback in the output file.
+          Without this column all process variables are averaged.
     \item {\tt DoublePrecision} --- Optional long column. If value is non-zero the process variable
           will be logged as a double-precision number.  Otherwise it will be logged as a single-precision
           number.
@@ -157,7 +157,8 @@ Writes values of process variables or devices to a binary SDDS file.
   \item {\tt -dataStrobePV=<PVname>} --- Logs data when the named PV changes value,
       typically to the current UNIX time, providing an external data strobe.
   \item {\tt -logInterval=<interval>} --- Specifies the number of sampling intervals to average before
-      writing to the output file.
+      writing to the output file. Samples that could not be read are left out of the average. If a
+      process variable could not be read at all during the interval, zero is logged.
   \item {\tt -flushInterval=<interval>} --- Number of sampling intervals between forced flushes of data to disk.
   \item {\tt -watchInput} --- Exits if any input file or its link target is modified.
   \item {\tt -steps=<integer-value>} --- Number of readbacks for each process variable before normal exiting.

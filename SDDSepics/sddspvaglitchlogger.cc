@@ -203,6 +203,7 @@ typedef struct datanode {
   unsigned short hasdata;
   long step; /* fixed columns*/
   double ElapsedTime, EpochTime, TimeOfDay, DayOfMonth;
+  int32_t CAerrors; /* number of values that could not be read */
   double **values;
   long *elements;
   struct datanode *next;
@@ -226,6 +227,7 @@ typedef struct
   long *elements;
   double TriggerTime;
   long *ReadbackIndex, alarmIndex, glitchIndex, trigIndex;
+  long CAerrors; /* of the last reading */
   DATANODE *firstNode, *Node;
   PVA_OVERALL *pva;
 } DATASETS;
@@ -1308,7 +1310,7 @@ int main(int argc, char **argv) {
         logger.TimeOfDay = logger.StartHour + logger.ElapsedTime / 3600.0;
         logger.DayOfMonth = logger.StartDay + logger.ElapsedTime / 3600.0 / 24.0;
         for (i = 0; i < logger.numDatasets; i++) {
-          logger.CAerrors += ReadCAValues(&logger, i);
+          logger.datasets[i].CAerrors = ReadCAValues(&logger, i);
         }
         /* write values to node,i.e, store data in buffer */
         for (i = 0; i < logger.numDatasets; i++) {
@@ -1317,6 +1319,7 @@ int main(int argc, char **argv) {
           logger.datasets[i].Node->EpochTime = logger.EpochTime;
           logger.datasets[i].Node->TimeOfDay = logger.TimeOfDay;
           logger.datasets[i].Node->DayOfMonth = logger.DayOfMonth;
+          logger.datasets[i].Node->CAerrors = logger.datasets[i].CAerrors;
           for (j = 0; j < logger.datasets[i].variables; j++) {
             for (k = 0; k < logger.datasets[i].elements[j]; k++) {
               logger.datasets[i].Node->values[j][k] = logger.datasets[i].values[j][k];
@@ -3670,7 +3673,7 @@ long getTriggerData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrigRequest, l
 void CheckTriggerAndFlushData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrigRequest, long alarmTrigChannels) {
   int i, a = 0, t = 0, g = 0, j, useArrays, index;
   char *PageTimeStamp;
-  long caErrors = 0, executes = 0;
+  long executes = 0;
   char **executeScript = NULL;
 
   for (i = 0; i < logger->numDatasets; i++) {
@@ -3862,7 +3865,8 @@ void CheckTriggerAndFlushData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrig
                                    "Step", (logger->datasets)[i].Node->step,
                                    "Time", (logger->datasets)[i].Node->EpochTime,
                                    "TimeOfDay", (logger->datasets)[i].Node->TimeOfDay,
-                                   "DayOfMonth", (logger->datasets)[i].Node->DayOfMonth, NULL))
+                                   "DayOfMonth", (logger->datasets)[i].Node->DayOfMonth,
+                                   "CAerrors", (logger->datasets)[i].Node->CAerrors, NULL))
               /* terminate with NULL if SDDS_BY_NAME or with -1 if SDDS_BY_INDEX */
               SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             useArrays = 0;
@@ -3885,7 +3889,7 @@ void CheckTriggerAndFlushData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrig
                   (!SDDS_AppendToArrayVararg((logger->datasets)[i].dataset, (char *)"Time", SDDS_CONTIGUOUS_DATA, &((logger->datasets)[i].Node->EpochTime), 1, logger->row + 1)) ||
                   (!SDDS_AppendToArrayVararg((logger->datasets)[i].dataset, (char *)"TimeOfDay", SDDS_CONTIGUOUS_DATA, &((logger->datasets)[i].Node->TimeOfDay), 1, logger->row + 1)) ||
                   (!SDDS_AppendToArrayVararg((logger->datasets)[i].dataset, (char *)"DayOfMonth", SDDS_CONTIGUOUS_DATA, &((logger->datasets)[i].Node->DayOfMonth), 1, logger->row + 1)) ||
-                  (!SDDS_AppendToArrayVararg((logger->datasets)[i].dataset, (char *)"CAerrors", SDDS_CONTIGUOUS_DATA, &(caErrors), 1, logger->row + 1))) {
+                  (!SDDS_AppendToArrayVararg((logger->datasets)[i].dataset, (char *)"CAerrors", SDDS_CONTIGUOUS_DATA, &((logger->datasets)[i].Node->CAerrors), 1, logger->row + 1))) {
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
               }
             }
@@ -3905,16 +3909,22 @@ void CheckTriggerAndFlushData(LOGGER_DATA *logger, ALARMTRIG_REQUEST **alarmTrig
         (logger->trigBeforeCount)[i] = 0;
         (logger->pointsLeft)[i] = logger->glitchAfter;
         (logger->datasets)[i].Node = glitchNode[i]->next;
-        if ((logger->datasets)[i].triggerMode & TRIGGER) {
-          (logger->triggerRequest)[t].triggerArmed = 1;
-          (logger->triggerRequest)[t].trigStep = 0;
+        /* Arm all triggers of this file. Several may have fired together or while the samples
+           after the trigger were taken, and trigIndex and glitchIndex name only one of them. */
+        for (t = 0; t < logger->triggerChannels; t++) {
+          if ((logger->triggerRequest)[t].dataIndex == i) {
+            (logger->triggerRequest)[t].triggerArmed = 1;
+            (logger->triggerRequest)[t].trigStep = 0;
+          }
         }
         if ((logger->datasets)[i].triggerMode & ALARMTRIGGER) {
-          (*alarmTrigRequest)[a].trigStep = 0;
+          (*alarmTrigRequest)[(logger->datasets)[i].alarmIndex].trigStep = 0;
         }
-        if ((logger->datasets)[i].triggerMode & GLITCHTRIGGER) {
-          (logger->glitchRequest)[g].trigStep = 0;
-          (logger->glitchRequest)[g].glitchArmed = 1;
+        for (g = 0; g < logger->glitchChannels; g++) {
+          if ((logger->glitchRequest)[g].dataIndex == i) {
+            (logger->glitchRequest)[g].trigStep = 0;
+            (logger->glitchRequest)[g].glitchArmed = 1;
+          }
         }
         (logger->datasets)[i].triggerMode = 0;
       }

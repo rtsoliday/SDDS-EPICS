@@ -80,6 +80,20 @@ Advanced Photon Source.
 - [`sddspvtest`](doc/sddspvtest.tex) writes the fail value to its output PV
   if a tested PV cannot be read. Previously the PV kept its last value. A NaN
   reading now fails the test.
+- [`sddsglitchlogger`](doc/sddsglitchlogger.tex) and
+  [`sddspvaglitchlogger`](doc/sddspvaglitchlogger.tex) no longer lose
+  triggers. Previously a trigger stayed off until the logger was restarted if
+  it fired together with another one of the same output file. Values that
+  could not be read are now counted in `CAerrors`, which was always zero.
+- Averages in [`sddslogger`](doc/sddslogger.tex) and
+  [`sddspvalogger`](doc/sddspvalogger.tex) use only the samples that were read.
+  Previously missing samples counted as zero. With `-oncaerror=skip`,
+  [`sddsstatmon`](doc/sddsstatmon.tex) no longer mixes samples of earlier rows
+  into its statistics, and writes no row if fewer than two samples were read.
+- [`sddsmonitor`](doc/sddsmonitor.tex) with `-oncaerror=skiprow` no longer
+  leaves empty rows or stops with a row number error.
+- [`sddswmonitor`](doc/sddswmonitor.tex) calculates correct `-rms` and
+  `-bandwidthLimitedRMS` values for waveforms of type `long`.
 
 ## Repository layout
 

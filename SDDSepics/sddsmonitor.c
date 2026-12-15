@@ -525,6 +525,7 @@ typedef struct datanode {
   unsigned short hasdata;
   long step; /* fixed columns*/
   double ElapsedTime, EpochTime, TimeOfDay, DayOfMonth;
+  int32_t CAerrors; /* number of values that could not be read */
   double *values;
   struct datanode *next;
 } DATANODE, *PDATANODE;
@@ -1801,6 +1802,18 @@ int main(int argc, char **argv) {
         case ONCAERROR_USEZERO:
           break;
         case ONCAERROR_SKIPROW:
+          if (verbose) {
+            printf("Step %ld---read errors---continuing\n", Step);
+            fflush(stdout);
+          }
+          /* The errors may last, so write the rows there are, as for failed conditions */
+          if (SDDSFlushNeeded) {
+            if (!SDDS_UpdatePage(&output_page, FLUSH_TABLE))
+              SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
+            SDDSFlushNeeded = 0;
+          }
+          /* the next step uses this row */
+          outputRow--;
           continue;
         case ONCAERROR_EXIT:
           return (1);
@@ -2158,6 +2171,7 @@ int main(int argc, char **argv) {
       Node->EpochTime = EpochTime;
       Node->TimeOfDay = TimeOfDay;
       Node->DayOfMonth = DayOfMonth;
+      Node->CAerrors = CAerrors;
       for (j = 0; j < n_variables; j++)
         Node->values[j] = values[j];
       Node->hasdata = 1;
@@ -2334,6 +2348,10 @@ int main(int argc, char **argv) {
                                      "PostTrigger", (short)0,
                                      NULL)) /* terminate with NULL if SDDS_BY_NAME or with -1 if SDDS_BY_INDEX */
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
+              if ((!append || CAerrorsColumnPresent) &&
+                  !SDDS_SetRowValues(&output_page, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, row,
+                                     "CAerrors", Node->CAerrors, NULL))
+                SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
               if (SetValuesFromIndex(&output_page, row, ReadbackIndex, Node->values, n_variables, Precision)) {
                 SDDS_Bomb("Something wrong with subroutine SetValuesFromIndex.");
               }
@@ -2386,6 +2404,10 @@ int main(int argc, char **argv) {
                                  "DayOfMonth", Node->DayOfMonth,
                                  "PostTrigger", (short)1,
                                  NULL))
+            SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
+          if ((!append || CAerrorsColumnPresent) &&
+              !SDDS_SetRowValues(&output_page, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, row,
+                                 "CAerrors", Node->CAerrors, NULL))
             SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
           if (SetValuesFromIndex(&output_page, row, ReadbackIndex, Node->values, n_variables, Precision)) {
             SDDS_Bomb("Something wrong with subroutine SetValuesFromIndex.");

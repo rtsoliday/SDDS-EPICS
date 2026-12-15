@@ -278,7 +278,7 @@ void FreeReadMemory(long variables, char **pvs, char **names, char **units, char
                     double *data1, double *data2, double *data3, double *data4, int32_t *dataType);
 
 double rmsValueFloat(float *y, long n);
-double rmsValueLong(long *y, long n);
+double rmsValueLong(int32_t *y, long n);
 double rmsValueShort(short *y, long n);
 double bandwidthLimitedRMS(double *fftIndepVariable, double *fftDepenQuantity, long rows, double minFreq, double maxFreq, short scaleByOneOverOmegaSquared);
 
@@ -1457,7 +1457,7 @@ int main(int argc, char **argv) {
               }
             } else if (readbackDataType[i] == SDDS_LONG) {
               for (j = 0; j < waveformLength; j++) {
-                fftDepenQuantity[j] = ((long *)waveformData[i])[j];
+                fftDepenQuantity[j] = ((int32_t *)waveformData[i])[j];
               }
             } else if (readbackDataType[i] == SDDS_SHORT) {
               for (j = 0; j < waveformLength; j++) {
@@ -1503,7 +1503,7 @@ int main(int argc, char **argv) {
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             } else if (readbackDataType[i] == SDDS_LONG) {
               if (!SDDS_SetParameters(&outTable, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, buffer,
-                                      rmsValueLong((long *)waveformData[i], waveformLength), NULL))
+                                      rmsValueLong((int32_t *)waveformData[i], waveformLength), NULL))
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             } else if (readbackDataType[i] == SDDS_SHORT) {
               if (!SDDS_SetParameters(&outTable, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, buffer,
@@ -1537,7 +1537,7 @@ int main(int argc, char **argv) {
               }
             } else if (readbackDataType[i] == SDDS_LONG) {
               for (j = 0; j < waveformLength; j++) {
-                fftDepenQuantity[j] = ((long *)accWaveformData[i])[j];
+                fftDepenQuantity[j] = ((int32_t *)accWaveformData[i])[j];
               }
             } else if (readbackDataType[i] == SDDS_SHORT) {
               for (j = 0; j < waveformLength; j++) {
@@ -1582,7 +1582,7 @@ int main(int argc, char **argv) {
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             } else if (readbackDataType[i] == SDDS_LONG) {
               if (!SDDS_SetParameters(&outTable, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, buffer,
-                                      rmsValueLong((long *)accWaveformData[i], waveformLength), NULL))
+                                      rmsValueLong((int32_t *)accWaveformData[i], waveformLength), NULL))
                 SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
             } else if (readbackDataType[i] == SDDS_SHORT) {
               if (!SDDS_SetParameters(&outTable, SDDS_BY_NAME | SDDS_PASS_BY_VALUE, buffer,
@@ -1939,14 +1939,14 @@ double rmsValueFloat(float *y, long n) {
   return (sqrt(sum / n));
 }
 
-double rmsValueLong(long *y, long n) {
+double rmsValueLong(int32_t *y, long n) {
   long i;
   double sum;
 
   if (!n)
     return (0.0);
   for (i = sum = 0; i < n; i++)
-    sum += y[i] * y[i];
+    sum += (double)y[i] * y[i]; /* the product may not fit in 32 bits */
   return (sqrt(sum / n));
 }
 

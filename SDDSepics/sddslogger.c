@@ -355,9 +355,10 @@ typedef struct
   long n_variables, CAerrors;
   long rowCAerrors; /* CA errors in all the samples averaged for the next row */
   int32_t *Average, *DoublePrecision;
-  double *ScaleFactors, *DeadBands, *values, *baselineValues, *averageValues;
+  double *ScaleFactors, *DeadBands, *values, *baselineValues;
+  double *averageValues; /* sums of the samples until AverageSamples() is called */
+  long *samplesRead;     /* number of samples in each sum */
   chid *channelID;
-  short *connectedInTime;
   long enumPVs;
   ENUM_PV *enumPV;
   char *lastlink; /* name of last link of filename, eg. lastlink is filename2 for filename-->filename1-->filenam2-->filename3 */
@@ -512,7 +513,9 @@ static char *AuxiliaryColumnNames[NAuxiliaryColumnNames] = {
   "CAerrors",
 };
 
-long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double factor, double pendIOTime);
+long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double pendIOTime);
+void AverageSamples(INPUTFILENAME *input);
+void ClearSamples(INPUTFILENAME *input);
 
 long getScalarMonitorDataLocal(char ***DeviceName, char ***ReadMessage,
                                char ***ReadbackName, char ***ReadbackUnits,
@@ -581,7 +584,7 @@ int main(int argc, char **argv) {
     generationsTimeLimit, *CondScaleFactor = NULL, *CondLowerLimit = NULL, *CondUpperLimit = NULL,
                           *CondHoldoff = NULL, *CondDataBuffer = NULL, HourNow, DayNow, StartTime, RunStartTime, RowTime,
                           generationsTimeStop, ElapsedTime, LastHour, LastDay,
-                          EpochTime, TimeOfDay, DayOfMonth, SampleTimeToExecute, SampleTimeToWait, factor, RunTime, PingTime;
+                          EpochTime, TimeOfDay, DayOfMonth, SampleTimeToExecute, SampleTimeToWait, RunTime, PingTime;
   long double LEpochTime;
   unsigned long CondMode, dummyFlags, appendFlags, dailyFilesFlags, monthlyFilesFlags;
   char *precision_string, *onerror, *CondFile, *generationsDelimiter, **CondDeviceName = NULL,
@@ -1060,7 +1063,6 @@ int main(int argc, char **argv) {
       !(output_page = tmalloc(sizeof(*output_page) * numFiles)))
     SDDS_Bomb("Memory allocation failure");
 
-  factor = 1.0 / LogInterval;
   if (totalTimeSet) {
     if (steps_set) {
       printf("Option time supersedes option steps\n");
@@ -1121,7 +1123,7 @@ int main(int argc, char **argv) {
         !(input[i].averageValues = (double *)malloc(sizeof(double) * input[i].n_variables)) ||
         !(input[i].baselineValues = (double *)malloc(sizeof(double) * input[i].n_variables)) ||
         !(input[i].channelID = (chid *)malloc(sizeof(*input[i].channelID) * input[i].n_variables)) ||
-        !(input[i].connectedInTime = (short *)malloc(sizeof(*input[i].connectedInTime) * input[i].n_variables)))
+        !(input[i].samplesRead = (long *)malloc(sizeof(*input[i].samplesRead) * input[i].n_variables)))
       SDDS_Bomb("memory allocation failure");
 
     if (generations) {
@@ -1203,8 +1205,8 @@ int main(int argc, char **argv) {
       fprintf(stdout, "Searching for PVs for file %ld (%s)\n", i, output[i].filename);
     input[i].enumPVs = 0;
     input[i].enumPV = NULL;
+    ClearSamples(&input[i]);
     for (j = 0; j < input[i].n_variables; j++) {
-      input[i].averageValues[j] = 0;
       if (ca_search(input[i].DeviceNames[j], input[i].channelID + j) != ECA_NORMAL) {
         fprintf(stderr, "error: problem doing search for %s\n", input[i].DeviceNames[j]);
         return (1);
@@ -1666,18 +1668,15 @@ int main(int argc, char **argv) {
       continue;
     }
 
-    CAerrors = ReadScalarValuesModified(input, numFiles, factor, pendIOtime);
+    CAerrors = ReadScalarValuesModified(input, numFiles, pendIOtime);
     for (i = 0; i < numFiles; i++)
       /* LogStep is 0 for the first of the samples averaged for a row. */
       input[i].rowCAerrors = input[i].CAerrors + (LogStep ? input[i].rowCAerrors : 0);
     if (CAerrors != 0) {
       if (onerrorindex == ONERROR_USEZERO) {
       } else if (onerrorindex == ONERROR_SKIPROW) {
-        for (i = 0; i < numFiles; i++) {
-          for (j = 0; j < input[i].n_variables; j++) {
-            input[i].averageValues[j] = 0;
-          }
-        }
+        for (i = 0; i < numFiles; i++)
+          ClearSamples(&input[i]);
         LogStep = 0;
         if (datastrobeTriggerPresent) {
           epicsMutexLock(datastrobeTriggerMutex);
@@ -1703,11 +1702,8 @@ int main(int argc, char **argv) {
       }
     }
     if (i != numFiles) {
-      for (i = 0; i < numFiles; i++) {
-        for (j = 0; j < input[i].n_variables; j++) {
-          input[i].averageValues[j] = 0;
-        }
-      }
+      for (i = 0; i < numFiles; i++)
+        ClearSamples(&input[i]);
       LogStep = 0;
       if (datastrobeTriggerPresent) {
         epicsMutexLock(datastrobeTriggerMutex);
@@ -1778,6 +1774,7 @@ int main(int argc, char **argv) {
     }
 
     for (i = 0; i < numFiles; i++) {
+      AverageSamples(&input[i]);
 
       if (highTimePrecision) {
         if (!SDDS_SetRowValues(&output_page[i], SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow[i],
@@ -1961,11 +1958,8 @@ int main(int argc, char **argv) {
             }
           */
     }
-    for (i = 0; i < numFiles; i++) {
-      for (j = 0; j < input[i].n_variables; j++) {
-        input[i].averageValues[j] = 0;
-      }
-    }
+    for (i = 0; i < numFiles; i++)
+      ClearSamples(&input[i]);
     LogStep = 0;
 
     if (watchInput) {
@@ -2116,8 +2110,8 @@ void FreeInputFiles(INPUTFILENAME *input, long numFiles) {
       free(input[i].averageValues);
     if (input[i].channelID)
       free(input[i].channelID);
-    if (input[i].connectedInTime)
-      free(input[i].connectedInTime);
+    if (input[i].samplesRead)
+      free(input[i].samplesRead);
     for (j = 0; j < input[i].enumPVs; j++) {
       for (k = 0; k < input[i].enumPV[j].no_str; k++)
         free(input[i].enumPV[j].strs[k]);
@@ -2132,7 +2126,38 @@ void FreeInputFiles(INPUTFILENAME *input, long numFiles) {
   free(input);
 }
 
-long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double factor, double pendIOtime) {
+/**
+ * @brief Forgets the samples taken since the last row.
+ */
+void ClearSamples(INPUTFILENAME *input) {
+  long i;
+  for (i = 0; i < input->n_variables; i++) {
+    input->averageValues[i] = 0;
+    input->samplesRead[i] = 0;
+  }
+}
+
+/**
+ * @brief Replaces the sums in averageValues by averages over the samples that were read.
+ *
+ * Samples that could not be read are left out. A variable that was never read stays 0.
+ */
+void AverageSamples(INPUTFILENAME *input) {
+  long i;
+  for (i = 0; i < input->n_variables; i++)
+    if (input->samplesRead[i] > 1)
+      input->averageValues[i] /= input->samplesRead[i];
+}
+
+/**
+ * @brief Reads one sample of all variables and adds it to the sums for the next row.
+ *
+ * Values that cannot be read are set to 0, counted in CAerrors and not added to the sums.
+ * Variables that are not to be averaged keep only the latest sample.
+ *
+ * @return Nonzero if any value could not be read.
+ */
+long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double pendIOtime) {
   long i, j, caErrors;
 
   caErrors = 0;
@@ -2146,50 +2171,33 @@ long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double factor
     input[i].CAerrors = 0;
   }
 
+  /* Values that are still marked after ca_pend_io() were not read, whatever the reason. */
   for (j = 0; j < numFiles; j++) {
     for (i = 0; i < input[j].n_variables; i++) {
-      if (!(input[j].connectedInTime[i] = ca_state(input[j].channelID[i]) == cs_conn)) {
-        input[j].values[i] = 0;
-        input[j].CAerrors++;
-        caErrors = 1;
-        continue;
-      }
       MarkScalarUnread(&input[j].values[i]);
-      if (ca_get(DBR_DOUBLE, input[j].channelID[i], &input[j].values[i]) != ECA_NORMAL) {
-        input[j].values[i] = 0;
-        input[j].CAerrors++;
-        caErrors = 1;
-        continue;
-      }
+      if (ca_state(input[j].channelID[i]) == cs_conn)
+        ca_get(DBR_DOUBLE, input[j].channelID[i], &input[j].values[i]);
     }
   }
   ca_pend_io(pendIOtime);
 
   for (j = 0; j < numFiles; j++) {
-    /* Values that got no reply in time are errors, not repeats of the last reading. */
-    for (i = 0; i < input[j].n_variables; i++)
+    for (i = 0; i < input[j].n_variables; i++) {
+      long averaged = !input[j].Average || input[j].Average[i] != 0;
+      if (!averaged) {
+        input[j].averageValues[i] = 0;
+        input[j].samplesRead[i] = 0;
+      }
       if (ScalarIsUnread(&input[j].values[i])) {
         input[j].values[i] = 0;
         input[j].CAerrors++;
         caErrors = 1;
+        continue;
       }
-    if (input[j].ScaleFactors) {
-      for (i = 0; i < input[j].n_variables; i++) {
+      if (input[j].ScaleFactors)
         input[j].values[i] *= input[j].ScaleFactors[i];
-      }
-    }
-    if (!input[j].Average) {
-      for (i = 0; i < input[j].n_variables; i++) {
-        input[j].averageValues[i] += (input[j].values[i] * factor);
-      }
-    } else {
-      for (i = 0; i < input[j].n_variables; i++) {
-        if (input[j].Average[i] == 0) {
-          input[j].averageValues[i] = input[j].values[i];
-        } else {
-          input[j].averageValues[i] += (input[j].values[i] * factor);
-        }
-      }
+      input[j].averageValues[i] += input[j].values[i];
+      input[j].samplesRead[i]++;
     }
   }
   return caErrors;
