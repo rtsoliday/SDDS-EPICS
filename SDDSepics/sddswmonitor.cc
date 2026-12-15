@@ -1246,12 +1246,14 @@ int main(int argc, char **argv) {
         break;
       }
     if (scalarPV) {
+      long scalarErrors;
       if (!strScalarExist)
-        CAerrors = ReadScalarValues(scalarPV, readMessage, scalarFactor,
-                                    scalarData, scalars, scalarCHID, pendIOtime);
+        scalarErrors = ReadScalarValues(scalarPV, readMessage, scalarFactor,
+                                        scalarData, scalars, scalarCHID, pendIOtime);
       else
-        CAerrors = ReadMixScalarValues(scalarPV, readMessage, scalarFactor, scalarData, scalarDataType,
-                                       strScalarData, scalars, scalarCHID, pendIOtime);
+        scalarErrors = ReadMixScalarValues(scalarPV, readMessage, scalarFactor, scalarData, scalarDataType,
+                                           strScalarData, scalars, scalarCHID, pendIOtime);
+      CAerrors += scalarErrors < 0 ? scalars : scalarErrors;
       if (CAerrors != 0) {
         switch (onCAerror) {
         case ONCAERROR_USEZERO:

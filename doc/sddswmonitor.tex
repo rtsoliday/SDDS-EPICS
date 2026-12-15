@@ -113,6 +113,7 @@ Time and other miscellaneous parameters are defined:
     \item {\tt DayOfMonth} --- Float column for system time in units of days. The day does not wrap around at the month boundary.
     \item {\tt Step} --- Long column for step number.
     \item {\tt CAerrors} --- Long column for number of channel access errors at each reading step.
+      A PV whose reply did not arrive in time is logged as zero and counts as an error.
   \end{itemize}
 
 For each connected scalar PV defined in the \verb+scalars+ command line option a parameter of type double is defined.

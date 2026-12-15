@@ -56,6 +56,9 @@ the per-PV or one-file layout. Its dictionary labels are restored as Channel
 Access strings; dictionary codes are not interpreted as EPICS state indices.
 Labels must fit in the Channel Access string limit of 39 bytes. Plain string
 waveform elements longer than 39 bytes are truncated.
+Unsigned and 64-bit integer waveform files are sent as \verb+double+. A waveform
+with an element that cannot be sent exactly, or that is outside the range of the
+PV's type, is reported and not restored.
 Restores use the waveform file's type and element count, including one-element
 waveforms, even when the destination PV has a larger capacity. A waveform file
 with more elements than the PV is truncated to the PV's element count with a

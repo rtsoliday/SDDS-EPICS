@@ -5,6 +5,11 @@
 \verb+sddspermissive+ monitors process variables and compares each value with
 permissive ranges read from an SDDS file.  If a PV leaves its allowed range,
 this program sets the message field and minor alarm of a run control PV.
+It does the same for a PV whose value is not a number and for a PV that is not
+connected.  After a PV reconnects, the alarm remains until a new value arrives
+and is within range.  If an IOC hangs without closing its connections, Channel
+Access reports its PVs as disconnected only after \verb+EPICS_CA_CONN_TMO+
+seconds (30 by default).
 
 \item \textbf{examples:}
 The following command checks the PVs listed in \verb+permissive.sdds+ for one
@@ -32,7 +37,8 @@ An SDDS file with required columns \verb+ControlName+, \verb+Description+,
 column selects the protocol.  Each page may also define parameters
 \verb+MaskControlName+, \verb+MaskMinimumValue+, \verb+MaskMaximumValue+,
 and \verb+MaskProvider+; when the mask PV lies within the mask range the page
-is ignored.
+is ignored.  A mask PV that is not connected or whose value is not a number
+does not mask its page.
 \end{itemize}
 
 \item \textbf{switches:}

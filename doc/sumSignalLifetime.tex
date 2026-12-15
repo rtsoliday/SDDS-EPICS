@@ -37,6 +37,9 @@ usage: sumSignalLifetime <inputFile> [<outputFile>]
   \begin{itemize}
   \item \verb|-triggerPV| and \verb|-periodPV| select the injection counter and
     requested period in seconds. Supply a PV name or its input file alias.
+    If the trigger PV disconnects, the program keeps running but makes no
+    updates, since it could miss an injection. After the PV reconnects, the
+    first value is not taken for an injection, and fits use only later data.
   \item \verb|-lifetimePV| writes the median to the named PV on each successful
     update. Omit this option to avoid writing a lifetime PV.
   \item \verb|-units| selects seconds (\verb|s|), minutes (\verb|min|) or

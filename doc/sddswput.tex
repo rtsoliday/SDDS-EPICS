@@ -27,6 +27,11 @@ usage: sddswput <inputfile>
     labels, rather than its codes. Labels must fit in the Channel Access
     string limit of 39 bytes. Plain string elements longer than 39 bytes are
     truncated to that limit.
+    Channel Access has no unsigned or 64-bit integer types, so columns of type
+    \verb|ushort|, \verb|ulong|, \verb|long64| and \verb|ulong64| are sent as
+    \verb|double|. If an element cannot be sent exactly (beyond
+    $2^{53}$, for example) or is outside the range of the PV's type, the program
+    prints an error and exits without setting that PV.
 \end{itemize}
 
 \item \textbf{switches:}

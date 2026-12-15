@@ -27,6 +27,23 @@ Advanced Photon Source.
   registers the source and tags directly with the named service. The ID
   must match the daemon. With just `LOG_HOST`, clients continue to use
   previously registered sources.
+- A PV that gives no reply before the Channel Access timeout now counts as a
+  read error in the monitors, loggers and feedforward programs. Its value is
+  zero instead of the last one, and options such as `-onCAerror=exit` apply.
+  `sddsfeedforward` and `sdds2dfeedforward` therefore hold their actuators when
+  a test PV does not answer.
+- `sddscontrollaw` and `sddspvacontrollaw` use every page of a waveform test
+  file and end if the run control record is lost. `sddspvacontrollaw` also ends
+  on NaN or infinite values, as `sddscontrollaw` already did.
+- `sddsfeedforward` and `sdds2dfeedforward` apply `ActuatorChangeLimit` to each
+  actuator. Previously only one actuator of a group was checked.
+- [`sddspermissive`](doc/sddspermissive.tex) raises its alarm for NaN values
+  and for PVs that are not connected.
+- [`sddswput`](doc/sddswput.tex) and [`sddscasr`](doc/sddscasr.tex) write
+  unsigned and 64-bit integer waveforms correctly, and refuse values that the
+  PV or Channel Access cannot represent.
+- [`sumSignalLifetime`](doc/sumSignalLifetime.tex) keeps running when an IOC is
+  lost, and makes no updates until the trigger PV is back.
 
 ## Repository layout
 

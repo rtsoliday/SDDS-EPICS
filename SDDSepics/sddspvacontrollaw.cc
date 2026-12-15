@@ -1099,7 +1099,11 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
     if (sddscontrollawGlobal->rcParam.PV) {
       if (getTimeInSecs() >= lastRCPingTime + 2) {
         lastRCPingTime = getTimeInSecs();
-        runControlPingWhileSleep(0.0);
+        if (runControlPingWhileSleep(0.0)) {
+          fprintf(stderr, "Problem pinging the run control record.\n");
+          FreeEverything();
+          return (1);
+        }
         if ((getTimeInSecs() - lastRCPingTime) > 5.0)
           pingSkipIteration = 1;
       }
@@ -1137,7 +1141,11 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
     if (sddscontrollawGlobal->rcParam.PV) {
       if (getTimeInSecs() >= lastRCPingTime + 2) {
         lastRCPingTime = getTimeInSecs();
-        runControlPingWhileSleep(0.0);
+        if (runControlPingWhileSleep(0.0)) {
+          fprintf(stderr, "Problem pinging the run control record.\n");
+          FreeEverything();
+          return (1);
+        }
         if ((getTimeInSecs() - lastRCPingTime) > 5.0)
           pingSkipIteration = 1;
       }
@@ -1157,7 +1165,11 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
       if (sddscontrollawGlobal->rcParam.PV) {
         if (getTimeInSecs() >= lastRCPingTime + 2) {
           lastRCPingTime = getTimeInSecs();
-          runControlPingWhileSleep(0.0);
+          if (runControlPingWhileSleep(0.0)) {
+            fprintf(stderr, "Problem pinging the run control record.\n");
+            FreeEverything();
+            return (1);
+          }
           if ((getTimeInSecs() - lastRCPingTime) > 5.0)
             pingSkipIteration = 1;
         }
@@ -1466,7 +1478,11 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
       if (sddscontrollawGlobal->rcParam.PV) {
         if (getTimeInSecs() >= lastRCPingTime + 2) {
           lastRCPingTime = getTimeInSecs();
-          runControlPingWhileSleep(0.0);
+          if (runControlPingWhileSleep(0.0)) {
+            fprintf(stderr, "Problem pinging the run control record.\n");
+            FreeEverything();
+            return (1);
+          }
         }
       }
     }
@@ -1541,7 +1557,11 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
          fprintf( stderr, "Waiting for %f seconds.\n", sleepTime); */
     if (sddscontrollawGlobal->rcParam.PV) {
       lastRCPingTime = getTimeInSecs();
-      runControlPingWhileSleep(outOfRange ? MAX(sleepTime, sddscontrollawGlobal->loopParam.interval) : timeLeft);
+      if (runControlPingWhileSleep(outOfRange ? MAX(sleepTime, sddscontrollawGlobal->loopParam.interval) : timeLeft)) {
+        fprintf(stderr, "Problem pinging the run control record.\n");
+        FreeEverything();
+        return (1);
+      }
     } else {
       if (pvaEscapableThreadSleep((outOfRange ? sleepTime : timeLeft), &(sddscontrollawGlobal->sigint)) == 1) {
         FreeEverything();
@@ -1728,6 +1748,12 @@ long readPVs(char **PVs, double *value, CHANNEL_INFO *channelInfo, PVA_OVERALL *
     for (i = 0; i < n; i++)
       value[i] = value[i] / aveParam->n;
   }
+  for (i = 0; i < n; i++)
+    if (!isfinite(value[i])) {
+      fprintf(stderr, "Error: value for %s is NaN or Inf\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
   return 0;
 }
 
@@ -1749,6 +1775,12 @@ long setPVs(char **PVs, double *value, CHANNEL_INFO *channelInfo, PVA_OVERALL *p
 #else
   long j;
   *(channelInfo[0].count) = n;
+  for (j = 0; j < n; j++)
+    if (!isfinite(value[j])) {
+      fprintf(stderr, "Error: %s has invalid value (NaN or Inf)\n", PVs[j]);
+      FreeEverything();
+      exit(1);
+    }
 
   for (j = 0; j < n; j++) {
     channelInfo[j].flag = 0;
@@ -6725,7 +6757,7 @@ long ReadWaveformData(WAVE_FORMS *wave_forms, double pendIOTime) {
 }
 
 void setupWaveformTests(WAVEFORM_TESTS *waveform_tests, CONTROL_NAME *readback, CONTROL_NAME *control, double interval, long verbose, double pendIOTime) {
-  long i, n, k = 0, rows = 0, ignoreExist = 0, m, despikeColumnPresent = 0;
+  long i, n, k = 0, rows = 0, ignoreExist = 0, m, despikeColumnPresent = 0, firstTest;
   SDDS_DATASET dataset;
   int32_t *index;
   int32_t *despike;
@@ -6884,6 +6916,8 @@ void setupWaveformTests(WAVEFORM_TESTS *waveform_tests, CONTROL_NAME *readback, 
       FreeEverything();
       exit(1);
     }
+    /* Each page describes the test of one waveform PV. */
+    firstTest = waveform_tests->waveformTests;
     while ((pageCode = SDDS_ReadPage(&dataset)) > 0) {
       k = waveform_tests->waveformTests;
       if ((waveform_tests->DeviceName = (char***)SDDS_Realloc(waveform_tests->DeviceName, sizeof(*waveform_tests->DeviceName) * (k + 1))) == NULL) {
@@ -7067,31 +7101,36 @@ void setupWaveformTests(WAVEFORM_TESTS *waveform_tests, CONTROL_NAME *readback, 
         waveform_tests->sleep[k] = sleep;
       if (holdOffTimeColumnPresent || holdOffIntervalColumnPresent)
         waveform_tests->holdOff[k] = holdOff;
+      if ((waveform_tests->outOfRange[k] = (int32_t*)calloc(rows, sizeof(long))) == NULL) {
+        fprintf(stderr, "memory allocation failure\n");
+        FreeEverything();
+        exit(1);
+      }
+      waveform_tests->waveformTests++;
+
+      if (despikeColumnPresent) {
+        if ((waveform_tests->despikeIndex[k] = (int32_t *)malloc(sizeof(int32_t) * rows)) == NULL) {
+          fprintf(stderr, "memory allocation failure\n");
+          FreeEverything();
+          exit(1);
+        }
+        for (m = 0; m < rows; m++) {
+          if (waveform_tests->despike[k][m]) {
+            waveform_tests->despikeIndex[k][waveform_tests->despikeValues[k]] = m;
+            waveform_tests->despikeValues[k]++;
+          }
+        }
+      }
     }
     if (laterPageReadFailed(&dataset, pageCode)) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
       FreeEverything();
       exit(1);
     }
-    if ((waveform_tests->outOfRange[k] = (int32_t*)calloc(rows, sizeof(long))) == NULL) {
-      fprintf(stderr, "memory allocation failure\n");
+    if (waveform_tests->waveformTests == firstTest) {
+      fprintf(stderr, "No data found in waveform test file %s\n", waveform_tests->testFile[i]);
       FreeEverything();
       exit(1);
-    }
-    waveform_tests->waveformTests++;
-
-    if (despikeColumnPresent) {
-      if ((waveform_tests->despikeIndex[k] = (int32_t *)malloc(sizeof(int32_t) * rows)) == NULL) {
-        fprintf(stderr, "memory allocation failure\n");
-        FreeEverything();
-        exit(1);
-      }
-      for (m = 0; m < rows; m++) {
-        if (waveform_tests->despike[k][m]) {
-          waveform_tests->despikeIndex[k][waveform_tests->despikeValues[k]] = m;
-          waveform_tests->despikeValues[k]++;
-        }
-      }
     }
     if (!SDDS_Terminate(&dataset)) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
@@ -7470,8 +7509,8 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
       k = controlWaveforms->readbackIndex[i][j];
       controlWaveforms->waveformData[i][j] = 0;
       if (k >= 0) {
-        if (isnan(control->value[0][k])) {
-          fprintf(stderr, "error: NaN found after matrix-readback multiplication (if no NaN found in readbacks which should be printed before this error message, check the matrix). Execution aborted.\n");
+        if (!isfinite(control->value[0][k])) {
+          fprintf(stderr, "error: NaN or Inf found after matrix-readback multiplication (if none was found in the readbacks, which would be printed before this error message, check the matrix). Execution aborted.\n");
           FreeEverything();
           exit(1);
         }

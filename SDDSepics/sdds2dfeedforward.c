@@ -2505,6 +2505,7 @@ long ComputeNewActuatorValues(FEEDFORWARD_DATA *feedforwardData, CONTROL_DATA *r
             (enablePVData->outOfLimit[ffGroup->enablePVIndex[iActuator]] ||
              (enablePVData->outOfTest && enablePVData->outOfTest[ffGroup->enablePVIndex[iActuator]])))
           continue;
+        actuatorIndex = ffGroup->actuatorIndex[iActuator];
         if (ffGroup->actuatorDeltaLimit[iActuator] > 0 &&
             (fracChange = fabs(actuatorData->value[actuatorIndex] -
                                actuatorData->lastValue[actuatorIndex]) /

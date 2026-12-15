@@ -57,12 +57,12 @@ usage: sddspvacontrollaw <inputfile> [-searchPath=<dir-path>] [-actuatorColumn=<
   \item {\tt -readbackLimit} --- maximum allowed readback error for each PV.
   \item {\tt -actionLimit} --- minimum absolute readback before applying corrections.
   \item {\tt -despike} --- despike readback data using neighbors and threshold tests.
-  \item {\tt -runControlPV} --- run control PV name or parameter.
+  \item {\tt -runControlPV} --- run control PV name or parameter. The program ends if it can no longer communicate with the run control record.
   \item {\tt -runControlDescription} --- run control description parameter.
   \item {\tt -controlLogFile} --- write actuator changes to a log file.
   \item {\tt -glitchLogFile} --- log data when RMS thresholds are exceeded.
   \item {\tt -CASecurityTest} --- verify write access to control PVs.
-  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars.
+  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars. All pages of a waveform test file are used, one for each waveform PV.
   \item {\tt -verbose} --- print extra information.
   \item {\tt -dryRun} --- compute corrections without writing to actuators.
 \end{itemize}

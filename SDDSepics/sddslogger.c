@@ -353,6 +353,7 @@ typedef struct
 {
   char *filename, **DeviceNames, **ReadMessages, **ReadbackNames, **ReadbackUnits;
   long n_variables, CAerrors;
+  long rowCAerrors; /* CA errors in all the samples averaged for the next row */
   int32_t *Average, *DoublePrecision;
   double *ScaleFactors, *DeadBands, *values, *baselineValues, *averageValues;
   chid *channelID;
@@ -1753,7 +1754,11 @@ int main(int argc, char **argv) {
       continue;
     }
 
-    if ((CAerrors = ReadScalarValuesModified(input, numFiles, factor, pendIOtime)) != 0) {
+    CAerrors = ReadScalarValuesModified(input, numFiles, factor, pendIOtime);
+    for (i = 0; i < numFiles; i++)
+      /* LogStep is 0 for the first of the samples averaged for a row. */
+      input[i].rowCAerrors = input[i].CAerrors + (LogStep ? input[i].rowCAerrors : 0);
+    if (CAerrors != 0) {
       if (onerrorindex == ONERROR_USEZERO) {
       } else if (onerrorindex == ONERROR_SKIPROW) {
         for (i = 0; i < numFiles; i++) {
@@ -1878,7 +1883,7 @@ int main(int argc, char **argv) {
       }
 
       if (!SDDS_SetRowValues(&output_page[i], SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow[i],
-                             "CAerrors", input[i].CAerrors, NULL)) {
+                             "CAerrors", input[i].rowCAerrors, NULL)) {
         SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
         errorFound = 1;
       }
@@ -2236,6 +2241,7 @@ long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double factor
         caErrors = 1;
         continue;
       }
+      MarkScalarUnread(&input[j].values[i]);
       if (ca_get(DBR_DOUBLE, input[j].channelID[i], &input[j].values[i]) != ECA_NORMAL) {
         input[j].values[i] = 0;
         input[j].CAerrors++;
@@ -2247,6 +2253,13 @@ long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double factor
   ca_pend_io(pendIOtime);
 
   for (j = 0; j < numFiles; j++) {
+    /* Values that got no reply in time are errors, not repeats of the last reading. */
+    for (i = 0; i < input[j].n_variables; i++)
+      if (ScalarIsUnread(&input[j].values[i])) {
+        input[j].values[i] = 0;
+        input[j].CAerrors++;
+        caErrors = 1;
+      }
     if (input[j].ScaleFactors) {
       for (i = 0; i < input[j].n_variables; i++) {
         input[j].values[i] *= input[j].ScaleFactors[i];

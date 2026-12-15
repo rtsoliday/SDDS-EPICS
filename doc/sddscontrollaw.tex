@@ -247,7 +247,8 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
   \item {\tt -pendIoTime=<real-value>} --- specifies maximum time to wait for connections and
                return values.  Default is 30.0s
   \item {\tt -runControlPV=string=<string>|parameter=<string>,pingTimeout=<value>} --- specifies a string parameter in <inputfile> whose value
-               is a runControl PV name.
+               is a runControl PV name. The program ends if it can no longer
+               communicate with the run control record.
   \item {\tt -runControlDescription=string=<string>|parameter=<string>} ---
                specifies a string parameter in <inputfile> whose value
                is a runControl PV description record.
@@ -297,7 +298,8 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
                MaximumValue and MinimumValue, and one optional short column - Ignore:
                which set the flags of whether ignore the pvs in the waveform. If Ignore column
                does not exist, then the readbacks and controls will consider to be testing pvs
-               in the waveforms.
+               in the waveforms. Each page of a waveform test file defines the test of
+               one waveform PV, and all pages are used.
   \item {\tt -postChangeExecution=<string>} --- execute the specified command after applying control changes.
 \end{itemize}
 

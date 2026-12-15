@@ -85,6 +85,7 @@ class IOC:
     ]
     for ft in ('CHAR', 'SHORT', 'USHORT', 'LONG', 'FLOAT', 'DOUBLE', 'STRING'):
       records.append(f'record(waveform,"$(P)wave{ft}") {{ field(FTVL,"{ft}") field(NELM,"16") }}')
+    records.append('record(waveform,"$(P)waveINT64") { field(FTVL,"INT64") field(NELM,"16") }')
     self.db = directory / 'records.db'
     self.db.write_text('\n'.join(records) + '\n')
     self.acf = directory / 'access.acf'

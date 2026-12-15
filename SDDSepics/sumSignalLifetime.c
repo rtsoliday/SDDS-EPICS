@@ -226,7 +226,9 @@ typedef struct
 {
   char *PV;
   chid channelID;
-  short initialized;
+  short initialized;       /* count is current; 0 while the PV is disconnected */
+  short reconnected;       /* the PV has reconnected and the main loop has not yet seen it */
+  double reconnectTime;    /* time (relative) at which it reconnected */
   long pending;            /* number of trigger events not yet processed */
   double firstTime;        /* time (relative) of earliest unprocessed trigger */
   double lastTime;         /* time (relative) of latest unprocessed trigger */
@@ -265,6 +267,8 @@ static short useLocalTimeStamps = 0;
 static TRIGGER_DATA trigger;
 static PERIOD_DATA period;
 
+void lifetimeExceptionHandler(struct exception_handler_args args);
+void triggerConnectionHandler(struct connection_handler_args args);
 void triggerEventHandler(struct event_handler_args event);
 void periodEventHandler(struct event_handler_args event);
 char *resolvePVName(char *name, char **controlName, char **readbackName, long n);
@@ -521,7 +525,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Unable to initiate channel access context\n");
     return 1;
   }
-  ca_add_exception_event(oag_ca_exception_handler, NULL);
+  ca_add_exception_event(lifetimeExceptionHandler, NULL);
 
   /* Read the input file */
   if (!getScalarMonitorData(&controlName, NULL, &readbackName, &readbackUnits, &scaleFactor, NULL, &nRows,
@@ -655,7 +659,12 @@ int main(int argc, char **argv) {
 
   referenceTime = getTimeInSecs();
 
-  /* Monitor the trigger and period PVs */
+  /* Monitor the trigger and period PVs.  The trigger PV is connected by now, so this
+     handler reports only later disconnects and reconnects. */
+  if (ca_change_connection_event(trigger.channelID, triggerConnectionHandler) != ECA_NORMAL) {
+    fprintf(stderr, "Error: unable to monitor the connection of %s\n", trigger.PV);
+    return 1;
+  }
   if (ca_create_subscription(DBR_TIME_DOUBLE, 1, trigger.channelID, DBE_VALUE,
                              triggerEventHandler, NULL, NULL) != ECA_NORMAL ||
       ca_create_subscription(DBR_DOUBLE, 1, period.channelID, DBE_VALUE,
@@ -677,6 +686,7 @@ int main(int argc, char **argv) {
   if (diagnosticFile)
     setupDiagnosticFile(&SDDSdiag, diagnosticFile, unitsOption[unitsCode]);
 
+  trigger.reconnected = 0; /* this was the initial connection */
   fitStartTime = lastUpdateTime = lastPingTime = nextSampleTime = relativeTimeNow();
 
   while (!sigint) {
@@ -700,6 +710,16 @@ int main(int argc, char **argv) {
       lastPingTime = now;
     }
 #endif
+
+    if (trigger.reconnected) {
+      /* Injections may have been missed while the trigger PV was disconnected, so a fit
+         must not include data from before it reconnected. */
+      trigger.reconnected = 0;
+      fitStartTime = trigger.reconnectTime + holdoff;
+      lastUpdateTime = trigger.reconnectTime;
+      discardSamplesBefore(bpm, nBPMs, fitStartTime);
+      discardSamplesBefore(other, nOther, fitStartTime);
+    }
 
     injection = 0;
     if (trigger.pending) {
@@ -727,6 +747,9 @@ int main(int argc, char **argv) {
       discardSamplesBefore(bpm, nBPMs, fitStartTime);
       discardSamplesBefore(other, nOther, fitStartTime);
       lastUpdateTime = relativeTimeNow();
+    } else if (!trigger.initialized) {
+      /* The trigger PV is disconnected, so data could span an injection: no update */
+      injection = -2;
     } else if (period.valid && period.value > 0 && now - lastUpdateTime >= period.value * (1 + lateFraction)) {
       /* No injection when expected: update from data accumulated since the last injection */
       injectionCount = trigger.count;
@@ -840,10 +863,43 @@ double relativeTimeNow(void) {
 }
 
 /**
+ * @brief Reports Channel Access exceptions without ending the program for a lost IOC.
+ *
+ * PVs that disconnect are skipped until they reconnect.  Only errors that are more
+ * severe than a warning go to the shared handler, which exits.
+ */
+void lifetimeExceptionHandler(struct exception_handler_args args) {
+  if (CA_EXTRACT_SEVERITY(args.stat) != CA_K_WARNING) {
+    oag_ca_exception_handler(args);
+    return;
+  }
+  fprintf(stderr, "Warning: %s", ca_message(args.stat));
+  if (args.chid)
+    fprintf(stderr, " (%s)", ca_name(args.chid));
+  else if (args.ctx)
+    fprintf(stderr, " (%s)", args.ctx);
+  fprintf(stderr, "; continuing\n");
+}
+
+/**
+ * @brief CA callback for a change in the connection of the injection trigger-count PV.
+ *
+ * Injections are not seen while the PV is disconnected.  The first value after it
+ * reconnects is a new initial value, not an injection.
+ */
+void triggerConnectionHandler(struct connection_handler_args args) {
+  if (args.op == CA_OP_CONN_DOWN) {
+    trigger.initialized = 0;
+    fprintf(stderr, "Warning: trigger PV %s disconnected; no lifetime updates until it reconnects\n", trigger.PV);
+  } else
+    fprintf(stderr, "Trigger PV %s reconnected\n", trigger.PV);
+}
+
+/**
  * @brief CA callback for the injection trigger-count PV.
  *
- * The first callback delivers the initial value and is not an injection.
- * Subsequent callbacks record the time of the injection.
+ * The first callback after connecting delivers the initial value and is not an
+ * injection.  Subsequent callbacks record the time of the injection.
  */
 void triggerEventHandler(struct event_handler_args event) {
   struct dbr_time_double *data;
@@ -856,6 +912,9 @@ void triggerEventHandler(struct event_handler_args event) {
   trigger.count = data->value;
   if (!trigger.initialized) {
     trigger.initialized = 1;
+    trigger.reconnected = 1;
+    trigger.reconnectTime = relativeTimeNow();
+    trigger.pending = 0;
     return;
   }
   if (useLocalTimeStamps || data->stamp.secPastEpoch == 0)
@@ -936,6 +995,8 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
     requested[j] = 0;
     if (ca_state(bpm[j].channelID) != cs_conn)
       continue;
+    /* A reading that does not arrive stays invalid, instead of repeating the last one. */
+    bpm[j].reading.severity = INVALID_ALARM;
     if (ca_array_get(DBR_TIME_DOUBLE, 1, bpm[j].channelID, &bpm[j].reading) != ECA_NORMAL) {
       (*caErrors)++;
       continue;
@@ -1635,6 +1696,9 @@ void sigint_interrupt_handler(int sig) {
 void rc_interrupt_handler(void) {
   if (ca_current_context() == NULL)
     return;
+  /* Closing the channel is not a lost connection, and the PV name may be freed by now. */
+  if (trigger.channelID)
+    ca_change_connection_event(trigger.channelID, NULL);
 #ifdef USE_RUNCONTROL
   if (rcParam.PV) {
     rcParam.status = runControlExit(rcParam.handle, &(rcParam.rcInfo));

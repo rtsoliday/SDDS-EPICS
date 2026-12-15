@@ -340,6 +340,11 @@
 #  include <unistd.h>
 #endif
 
+#include <float.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include "mdb.h"
 #include "SDDS.h"
 #include "sddsInput.h"
@@ -499,6 +504,66 @@ long ReadScalarValuesByType(char **deviceName, char **readMessage, long *dataTyp
   return caErrors;
 }
 
+/* A value that no IOC sends: a quiet NaN with an unusual payload. */
+static const uint64_t unreadScalarBits = UINT64_C(0x7FF8CAFE5DD5E41C);
+/* The same for a 40-character Channel Access string. */
+static const char *unreadString = "\001no reply\001";
+
+/**
+ * @brief Marks a value as not yet read, before ca_get() is called for it.
+ *
+ * ca_pend_io() reports only that some reply is missing, not which one.  Values
+ * still marked afterwards were not read.  The marker goes into the caller's own
+ * variable because Channel Access stores a late reply there even after
+ * ca_pend_io() has timed out, so a temporary buffer could not be freed safely.
+ */
+void MarkScalarUnread(double *value) {
+  memcpy(value, &unreadScalarBits, sizeof(*value));
+}
+
+/**
+ * @brief Returns nonzero if no reply has replaced the mark set by MarkScalarUnread().
+ */
+long ScalarIsUnread(double *value) {
+  return memcmp(value, &unreadScalarBits, sizeof(*value)) == 0;
+}
+
+/**
+ * @brief Sets values that got no reply to 0, as for PVs that are not connected.
+ *
+ * @return Number of values that got no reply.
+ */
+static long zeroUnreadScalars(char **deviceName, double *value, long n) {
+  long i, unread = 0;
+  for (i = 0; i < n; i++)
+    if (ScalarIsUnread(value + i)) {
+      fprintf(stderr, "error: no reply from %s\n", deviceName[i]);
+      value[i] = 0;
+      unread++;
+    }
+  return unread;
+}
+
+/**
+ * @brief Fills an array with a byte pattern, before ca_array_get() is called for it.
+ */
+static void markArrayUnread(void *data, size_t bytes) {
+  size_t i;
+  for (i = 0; i < bytes; i++)
+    ((unsigned char *)data)[i] = ((const unsigned char *)&unreadScalarBits)[i % sizeof(unreadScalarBits)];
+}
+
+/**
+ * @brief Returns nonzero if no reply has replaced the pattern set by markArrayUnread().
+ */
+static long arrayIsUnread(void *data, size_t bytes) {
+  size_t i;
+  for (i = 0; i < bytes; i++)
+    if (((unsigned char *)data)[i] != ((const unsigned char *)&unreadScalarBits)[i % sizeof(unreadScalarBits)])
+      return 0;
+  return bytes > 0;
+}
+
 long ReadScalarValues(char **deviceName, char **readMessage,
                       double *scaleFactor, double *value, long n,
                       chid *cid, double pendIOTime) {
@@ -534,6 +599,7 @@ long ReadScalarValues(char **deviceName, char **readMessage,
   }
   for (i = 0; i < n; i++) {
     if (ca_state(cid[i]) == cs_conn) {
+      MarkScalarUnread(value + i);
       if (ca_get(DBR_DOUBLE, cid[i], value + i) != ECA_NORMAL) {
         value[i] = 0;
         caErrors++;
@@ -549,6 +615,7 @@ long ReadScalarValues(char **deviceName, char **readMessage,
     fprintf(stderr, "error: problem reading some channels\n");
     /* exit(1);*/
   }
+  caErrors += zeroUnreadScalars(deviceName, value, n);
   if (scaleFactor)
     for (i = 0; i < n; i++)
       value[i] *= scaleFactor[i];
@@ -575,8 +642,10 @@ long ReadAverageScalarValues(char **deviceName, char **readMessage,
     sum[i] = 0;
 
   for (i = 0; i < averages; i++) {
-    if ((caErrors = ReadScalarValues(deviceName, readMessage, scaleFactor, value, n, cid, pendIOTime)) != 0)
+    if ((caErrors = ReadScalarValues(deviceName, readMessage, scaleFactor, value, n, cid, pendIOTime)) != 0) {
+      free(sum);
       return caErrors;
+    }
     for (j = 0; j < n; j++)
       sum[j] += value[j];
     if (i) {
@@ -701,6 +770,13 @@ long SizeOfDataType(long dataType) {
   return (result);
 }
 
+/**
+ * @brief Returns the Channel Access request type for reading into an array of an SDDS type.
+ *
+ * Channel Access has no 64-bit integer type.  Such an array is read as double,
+ * which has the same size, and must then be passed to ConvertCaWaveform().
+ * Use PutWaveformByDataType() to write an array.
+ */
 long DataTypeToCaType(long dataType) {
   long result = 0;
   switch (dataType) {
@@ -710,13 +786,13 @@ long DataTypeToCaType(long dataType) {
     break;
   case SDDS_LONG:
   case SDDS_ULONG:
-  case SDDS_LONG64:
-  case SDDS_ULONG64:
     result = DBR_LONG;
     break;
   case SDDS_FLOAT:
     result = DBR_FLOAT;
     break;
+  case SDDS_LONG64:
+  case SDDS_ULONG64:
   case SDDS_DOUBLE:
     result = DBR_DOUBLE;
     break;
@@ -737,6 +813,133 @@ long DataTypeToCaType(long dataType) {
     break;
   }
   return (result);
+}
+
+/**
+ * @brief Converts an array read with DataTypeToCaType() to its SDDS type, in place.
+ *
+ * Only the types that Channel Access delivers as double need converting.
+ */
+void ConvertCaWaveform(void *data, long dataType, long length) {
+  double value;
+  long i;
+  switch (dataType) {
+  case SDDS_LONG64:
+    for (i = 0; i < length; i++) {
+      memcpy(&value, (double *)data + i, sizeof(value));
+      /* Limit the range: converting an out-of-range double is undefined. */
+      ((int64_t *)data)[i] = isnan(value) ? 0 : value >= 9223372036854775808.0 ? INT64_MAX : value < -9223372036854775808.0 ? INT64_MIN : (int64_t)value;
+    }
+    break;
+  case SDDS_ULONG64:
+    for (i = 0; i < length; i++) {
+      memcpy(&value, (double *)data + i, sizeof(value));
+      ((uint64_t *)data)[i] = !(value > 0) ? 0 : value >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)value;
+    }
+    break;
+  case SDDS_LONGDOUBLE:
+    /* A long double can be larger than a double, so start from the end. */
+    for (i = length - 1; i >= 0; i--) {
+      memcpy(&value, (double *)data + i, sizeof(value));
+      ((long double *)data)[i] = value;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+/**
+ * @brief Sends an array of any numeric SDDS type to a PV with ca_array_put().
+ *
+ * Channel Access has no unsigned, 64-bit integer or long double types, so those
+ * are sent as double.  Nothing is sent if an integer would not arrive unchanged:
+ * a double holds integers exactly only up to 2^53, and the PV's own type may be
+ * smaller.
+ *
+ * @return 1 on success, 0 on failure after printing the reason.
+ */
+long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data) {
+  double *converted, lower = -DBL_MAX, upper = DBL_MAX;
+  long i, exact = 1, isInteger = 1, status;
+
+  switch (dataType) {
+  case SDDS_USHORT:
+  case SDDS_ULONG:
+  case SDDS_LONG64:
+  case SDDS_ULONG64:
+  case SDDS_LONGDOUBLE:
+    break;
+  default:
+    if (ca_array_put(DataTypeToCaType(dataType), length, cid, data) == ECA_NORMAL)
+      return 1;
+    fprintf(stderr, "error: problem setting %s\n", PV);
+    return 0;
+  }
+
+  switch (ca_field_type(cid)) {
+  case DBF_CHAR: /* signed or unsigned */
+    lower = SCHAR_MIN;
+    upper = UCHAR_MAX;
+    break;
+  case DBF_SHORT:
+    lower = SHRT_MIN;
+    upper = SHRT_MAX;
+    break;
+  case DBF_ENUM:
+    lower = 0;
+    upper = USHRT_MAX;
+    break;
+  case DBF_LONG:
+    lower = INT32_MIN;
+    upper = INT32_MAX;
+    break;
+  default:
+    break;
+  }
+  if (!(converted = (double *)malloc(sizeof(*converted) * (length > 0 ? length : 1)))) {
+    fprintf(stderr, "error: memory allocation failure setting %s\n", PV);
+    return 0;
+  }
+  for (i = 0; i < length && exact; i++) {
+    switch (dataType) {
+    case SDDS_USHORT:
+      converted[i] = ((unsigned short *)data)[i];
+      break;
+    case SDDS_ULONG:
+      converted[i] = ((uint32_t *)data)[i];
+      break;
+    case SDDS_LONG64:
+      converted[i] = (double)((int64_t *)data)[i];
+      exact = converted[i] < 9223372036854775808.0 && (int64_t)converted[i] == ((int64_t *)data)[i];
+      break;
+    case SDDS_ULONG64:
+      converted[i] = (double)((uint64_t *)data)[i];
+      exact = converted[i] < 18446744073709551616.0 && (uint64_t)converted[i] == ((uint64_t *)data)[i];
+      break;
+    default:
+      converted[i] = (double)((long double *)data)[i];
+      isInteger = 0;
+      break;
+    }
+    if (!exact) {
+      fprintf(stderr, "error: element %ld of the waveform for %s (", i, PV);
+      if (dataType == SDDS_LONG64)
+        fprintf(stderr, "%" PRId64, ((int64_t *)data)[i]);
+      else
+        fprintf(stderr, "%" PRIu64, ((uint64_t *)data)[i]);
+      fprintf(stderr, ") needs more digits than Channel Access can send; not set\n");
+    } else if (isInteger && (converted[i] < lower || converted[i] > upper)) {
+      fprintf(stderr, "error: element %ld of the waveform for %s (%.0f) is outside the range of the PV; not set\n", i, PV, converted[i]);
+      exact = 0;
+    }
+  }
+  status = exact && ca_array_put(DBR_DOUBLE, length, cid, converted) == ECA_NORMAL;
+  if (exact && !status)
+    fprintf(stderr, "error: problem setting %s\n", PV);
+  /* ca_array_put() has copied the data. */
+  free(converted);
+  return status;
 }
 
 long CaTypeToDataType(long caType) {
@@ -772,7 +975,8 @@ long CaTypeToDataType(long caType) {
 
 long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *offset,
                    long waveforms, int32_t *readbackDataType, chid *cid, double pendIOTime) {
-  long i, j, numBuffers = 0, pend = 0;
+  long i, j, numBuffers = 0, pend = 0, timedOut;
+  size_t bytes;
   long caErrors = 0;
   char **buffer = NULL;
 
@@ -790,7 +994,7 @@ long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *o
 
   for (i = 0; i < waveforms; i++) {
     if (!waveform[i])
-      waveform[i] = tmalloc(SizeOfDataType(readbackDataType[i]) * length+(offset?offset[i]:0));
+      waveform[i] = tmalloc(SizeOfDataType(readbackDataType[i]) * (length+(offset?offset[i]:0)));
     if (!cid[i]) {
       pend = 1;
       if (ca_search(readbackName[i], &(cid[i])) != ECA_NORMAL) {
@@ -809,26 +1013,52 @@ long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *o
     }
   }
   for (i = 0; i < waveforms; i++) {
-    if (ca_state(cid[i]) == cs_conn) {
-      if (readbackDataType[i] == SDDS_STRING) {
-        buffer[numBuffers] = tmalloc(sizeof(char) * (40 * length));
-        if (ca_array_get(DBR_STRING, length+(offset?offset[i]:0), cid[i], buffer[numBuffers]) != ECA_NORMAL) {
-          fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
-          exit(1);
-        }
-        numBuffers++;
-      } else {
-        if (ca_array_get(DataTypeToCaType(readbackDataType[i]), length+(offset?offset[i]:0), cid[i], waveform[i]) != ECA_NORMAL) {
-          fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
-          exit(1);
-        }
+    /* A waveform that cannot be read is set to zeros or empty strings, not left
+     * with the previous step's data. */
+    bytes = SizeOfDataType(readbackDataType[i]) * (length+(offset?offset[i]:0));
+    if (readbackDataType[i] == SDDS_STRING) {
+      if (!(buffer[numBuffers] = calloc(length+(offset?offset[i]:0), 40)))
+        bomb("memory allocation failure in ReadWaveforms", NULL);
+      numBuffers++;
+    }
+    if (ca_state(cid[i]) != cs_conn) {
+      if (readbackDataType[i] != SDDS_STRING)
+        memset(waveform[i], 0, bytes);
+      caErrors++;
+      continue;
+    }
+    if (readbackDataType[i] == SDDS_STRING) {
+      markArrayUnread(buffer[numBuffers-1], 40);
+      if (ca_array_get(DBR_STRING, length+(offset?offset[i]:0), cid[i], buffer[numBuffers-1]) != ECA_NORMAL) {
+        fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
+        exit(1);
       }
     } else {
-      caErrors++;
+      markArrayUnread(waveform[i], bytes);
+      if (ca_array_get(DataTypeToCaType(readbackDataType[i]), length+(offset?offset[i]:0), cid[i], waveform[i]) != ECA_NORMAL) {
+        fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
+        exit(1);
+      }
     }
   }
-  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
-    fprintf(stderr, "error: problem doing search for some channels\n");
+  if ((timedOut = ca_pend_io(pendIOTime) != ECA_NORMAL))
+    fprintf(stderr, "error: problem reading some channels\n");
+  numBuffers = 0;
+  for (i = 0; i < waveforms; i++) {
+    void *data = waveform[i];
+    bytes = SizeOfDataType(readbackDataType[i]) * (length+(offset?offset[i]:0));
+    if (readbackDataType[i] == SDDS_STRING) {
+      data = buffer[numBuffers++];
+      bytes = 40;
+    }
+    /* A few bytes could match the pattern by chance, so without a timeout only
+     * arrays at least as long as the pattern are judged by it. */
+    if ((timedOut || bytes >= sizeof(unreadScalarBits)) && arrayIsUnread(data, bytes)) {
+      fprintf(stderr, "error: no reply from %s\n", readbackName[i]);
+      memset(data, 0, bytes);
+      caErrors++;
+    } else if (readbackDataType[i] != SDDS_STRING)
+      ConvertCaWaveform(data, readbackDataType[i], length+(offset?offset[i]:0));
   }
   if (offset) {
     for (i=0; i<waveforms; i++) {
@@ -839,12 +1069,10 @@ long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *o
   }
   numBuffers = 0;
   for (i = 0; i < waveforms; i++) {
-    if (ca_state(cid[i]) == cs_conn) {
-      if (readbackDataType[i] == SDDS_STRING) {
-        for (j = 0; j < length; j++)
-          ((char **)waveform[i])[j] = (char *)&(buffer[numBuffers][40 * j]);
-        numBuffers++;
-      }
+    if (readbackDataType[i] == SDDS_STRING) {
+      for (j = 0; j < length; j++)
+        ((char **)waveform[i])[j] = (char *)&(buffer[numBuffers][40 * j]);
+      numBuffers++;
     }
   }
   free(buffer);
@@ -2519,19 +2747,24 @@ long ReadMixScalarValues(char **deviceName, char **readMessage,
   for (i = 0; i < n; i++) {
     if (ca_state(cid[i]) == cs_conn) {
       if (dataType[i] != SDDS_STRING) {
+        MarkScalarUnread(value + i);
         if (ca_get(DBR_DOUBLE, cid[i], value + i) != ECA_NORMAL) {
           value[i] = 0;
           caErrors++;
           fprintf(stderr, "error: problem reading %s\n", deviceName[i]);
         }
       } else {
+        strcpy(strData[i], unreadString);
         if (ca_get(DBR_STRING, cid[i], strData[i]) != ECA_NORMAL) {
+          strData[i][0] = 0;
           caErrors++;
           fprintf(stderr, "error: problem reading %s\n", deviceName[i]);
         }
       }
     } else {
       fprintf(stderr, "PV %s is not connected\n", deviceName[i]);
+      if (dataType[i] == SDDS_STRING)
+        strData[i][0] = 0;
       value[i] = 0;
       caErrors++;
     }
@@ -2539,6 +2772,13 @@ long ReadMixScalarValues(char **deviceName, char **readMessage,
   if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
     fprintf(stderr, "error: problem reading some channels\n");
   }
+  for (i = 0; i < n; i++)
+    if (dataType[i] == SDDS_STRING && strcmp(strData[i], unreadString) == 0) {
+      fprintf(stderr, "error: no reply from %s\n", deviceName[i]);
+      strData[i][0] = 0;
+      caErrors++;
+    }
+  caErrors += zeroUnreadScalars(deviceName, value, n);
   if (scaleFactor)
     for (i = 0; i < n; i++)
       value[i] *= scaleFactor[i];

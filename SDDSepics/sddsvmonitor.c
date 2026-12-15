@@ -956,19 +956,24 @@ int main(int argc, char **argv) {
         break;
       }
     }
-    if (scalarPV &&
-        (CAerrors = ReadScalarValues(scalarPV, readMessage, scalarFactor,
-                                     scalarData, scalars, scalarCHID, pendIOtime)))
-      switch (onCAerror) {
-      case ONCAERROR_USEZERO:
-        break;
-      case ONCAERROR_SKIPPAGE:
-        continue;
-      case ONCAERROR_EXIT:
-        fprintf(stderr, "%ld errors reading scalar values--aborting\n", CAerrors);
-        exit(1);
-        break;
-      }
+    if (scalarPV) {
+      long scalarErrors = ReadScalarValues(scalarPV, readMessage, scalarFactor,
+                                           scalarData, scalars, scalarCHID, pendIOtime);
+      if (scalarErrors < 0)
+        scalarErrors = scalars;
+      CAerrors += scalarErrors;
+      if (scalarErrors)
+        switch (onCAerror) {
+        case ONCAERROR_USEZERO:
+          break;
+        case ONCAERROR_SKIPPAGE:
+          continue;
+        case ONCAERROR_EXIT:
+          fprintf(stderr, "%ld errors reading scalar values--aborting\n", scalarErrors);
+          exit(1);
+          break;
+        }
+    }
     if (Step) {
       differences = doubleArrayDifferences(doubleValue, lastDoubleValue, readbackNames);
       if ((!logDuplicates && !differences) ||

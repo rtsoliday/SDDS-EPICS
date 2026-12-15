@@ -335,6 +335,9 @@ typedef struct
   char *bufferCopy;
   char **stringValue;
   void *waveformData;
+  /* Current values of a restored 64-bit integer waveform, which Channel Access
+   * can only read as double. */
+  double *currentData;
   /* used with channel access routines to give index via callback: */
   long usrValue, flag, *count;
 } CHANNEL_INFO;
@@ -986,6 +989,7 @@ long UpdateDataInfo(CONTROL_NAME *control_name, long variables, char **ControlNa
       control_name->valid[i] = 1;
       SDDS_CopyString(&control_name->ControlName[i], ControlName[i]);
       control_name->channelInfo[i].waveformData = NULL;
+      control_name->channelInfo[i].currentData = NULL;
       control_name->channelInfo[i].bufferCopy = NULL;
       control_name->IndirectName[i] = NULL;
       control_name->channelInfo[i].stringValue = NULL;
@@ -1079,6 +1083,7 @@ long UpdateDataInfo(CONTROL_NAME *control_name, long variables, char **ControlNa
             SDDS_CopyString(&control_name->IndirectName[count], "-");
         }
         control_name->channelInfo[count].waveformData = NULL;
+        control_name->channelInfo[count].currentData = NULL;
         control_name->channelInfo[count].stringValue = NULL;
         control_name->channelInfo[count].bufferCopy = NULL;
         control_name->channelInfo[count].length = 1;
@@ -1538,6 +1543,7 @@ void FreeDataMemory(CONTROL_NAME *control_name) {
     if (control_name->ValueString[i])
       free(control_name->ValueString[i]);
     free(control_name->channelInfo[i].waveformData);
+    free(control_name->channelInfo[i].currentData);
     free(control_name->channelInfo[i].bufferCopy);
     if (control_name->channelInfo[i].stringValue) {
       for (j = 0; j < control_name->channelInfo[i].length; j++)
@@ -2037,6 +2043,10 @@ static long RestoredWaveformCount(CONTROL_NAME *control_name, long i, short warn
   return count;
 }
 
+static long IsInteger64(long dataType) {
+  return dataType == SDDS_LONG64 || dataType == SDDS_ULONG64;
+}
+
 long ReadPVValue(CONTROL_NAME *control_name, long add, char *outputFile) {
   long i, caErrors=0;
   CHANNEL_INFO *channelInfo;
@@ -2075,10 +2085,16 @@ long ReadPVValue(CONTROL_NAME *control_name, long add, char *outputFile) {
                            channelInfo[i].bufferCopy) != ECA_NORMAL)
             caErrors = 1;
         } else {
+          void *buffer = channelInfo[i].waveformData;
+          if (IsInteger64(channelInfo[i].dataType)) {
+            if (!channelInfo[i].currentData)
+              channelInfo[i].currentData = tmalloc(sizeof(double) * channelInfo[i].length);
+            buffer = channelInfo[i].currentData;
+          }
           if (ca_array_get(DataTypeToCaType(channelInfo[i].dataType),
                            count,
                            channelInfo[i].channelID,
-                           channelInfo[i].waveformData) != ECA_NORMAL)
+                           buffer) != ECA_NORMAL)
             caErrors = 1;
         }
         if (caErrors) {
@@ -2135,6 +2151,11 @@ long ReadPVValue(CONTROL_NAME *control_name, long add, char *outputFile) {
     }
   } else {
     for (i = 0; i < control_name->variables; i++) {
+      if (control_name->valid[i] && control_name->CAError[i] == 'n' && channelInfo[i].currentData) {
+        long count = RestoredWaveformCount(control_name, i, 0);
+        memcpy(channelInfo[i].waveformData, channelInfo[i].currentData, sizeof(double) * count);
+        ConvertCaWaveform(channelInfo[i].waveformData, channelInfo[i].dataType, count);
+      }
       if (channelInfo[i].length == 1) {
 	if (add && channelInfo[i].dataType!=SDDS_STRING && control_name->ValueString[i]!=NULL)
 	  control_name->doubleValue[i] += atof(control_name->ValueString[i]);
@@ -2313,11 +2334,12 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 			     control_name->channelInfo[i].bufferCopy) != ECA_NORMAL)
 	      caErrors = 1;
 	  } else {
-	    if (ca_array_put(DataTypeToCaType(control_name->channelInfo[i].dataType),
-			     count,
-			     control_name->channelInfo[i].channelID,
-			     control_name->channelInfo[i].waveformData) != ECA_NORMAL)
-	      caErrors = 1;
+            if (!PutWaveformByDataType(control_name->ControlName[i],
+                                       control_name->channelInfo[i].channelID,
+                                       control_name->channelInfo[i].dataType,
+                                       count,
+                                       control_name->channelInfo[i].waveformData))
+              caErrors = 1;
 	  }
 	  if (caErrors) {
 	    fprintf(stderr, "Error, unable to set value of %s\n", control_name->ControlName[i]);

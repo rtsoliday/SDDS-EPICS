@@ -591,6 +591,45 @@ int ConnectPVs(PVA_OVERALL *pva, MONITOR_DATA *monitor) {
   return (0);
 }
 
+/**
+ * @brief Remembers when a PV was last seen disconnected.
+ */
+typedef struct
+{
+  bool lost;
+  uint64_t generation; /* monitorGeneration at that time */
+} LOST_PV;
+
+/**
+ * @brief Returns true if a PV is connected and has sent a value since it last connected.
+ *
+ * The last value from before a disconnect stays in memory, but says nothing about
+ * the present state.  This must be called on every pass to notice a disconnect.
+ */
+static bool HaveCurrentValue(PVA_OVERALL *pva, int64_t j, LOST_PV *lostPV) {
+  if (!pva->isConnected[j]) {
+    lostPV[j].lost = true;
+    lostPV[j].generation = pva->pvaData[j].monitorGeneration;
+    return false;
+  }
+  if (lostPV[j].lost) {
+    if (pva->pvaData[j].monitorGeneration == lostPV[j].generation)
+      return false;
+    lostPV[j].lost = false;
+  }
+  return pva->pvaData[j].numMonitorReadings > 0 &&
+         pva->pvaData[j].numMonitorElements > 0 &&
+         pva->pvaData[j].monitorData != NULL &&
+         pva->pvaData[j].monitorData[0].values != NULL;
+}
+
+/**
+ * @brief Returns true if value is within the range.  NaN is not.
+ */
+static bool InRange(double value, double minimum, double maximum) {
+  return value >= minimum && value <= maximum;
+}
+
 int EventLoop(PVA_OVERALL *pva, MONITOR_DATA *monitor) {
   epicsTime begin(epicsTime::getCurrent());
   long count, pingInterval, pingStep = 0;
@@ -601,12 +640,19 @@ int EventLoop(PVA_OVERALL *pva, MONITOR_DATA *monitor) {
   char cur_time[128];
   char *desc=NULL, *name=NULL;
   bool *mask_alerts;
+  const char *problem = "";
+  LOST_PV *lostPV;
   pingInterval = (long)(rcParam.pingInterval / .01);
   if (pingInterval == 0) {
     pingInterval = 1;
   }
 
   mask_alerts = (bool*)malloc(sizeof(bool) * monitor->pages);
+  lostPV = (LOST_PV *)calloc(pva->numPVs > 0 ? pva->numPVs : 1, sizeof(*lostPV));
+  if (!mask_alerts || !lostPV) {
+    fprintf(stderr, "memory allocation failure\n");
+    return (1);
+  }
   j = 0;
   for (p = 0; p < monitor->pages; p++) {
     mask_alerts[p] = false;
@@ -629,110 +675,107 @@ int EventLoop(PVA_OVERALL *pva, MONITOR_DATA *monitor) {
       fprintf(stderr, "Exiting due to executionTime limit\n");
       return (1);
     }
-    if ((count > 0) || (init == true)) {
-      init = false;
-      pass = true;
-      first = -1;
-      if (monitor->verbose) {
-        t = time(NULL);
-        ptm = localtime(&t);
-        strftime(cur_time, 128, "%H:%M:%S", ptm);
-      }
-      j = mask_start;
-      for (p = 0; p < monitor->pages; p++) {
-        for (i = 0; i < monitor->page[p].pvMaskCount; i++) {
-          if (pva->isConnected[j] && pva->pvaData[j].numMonitorReadings > 0 &&
-              pva->pvaData[j].numMonitorElements > 0 &&
-              pva->pvaData[j].monitorData != NULL &&
-              pva->pvaData[j].monitorData[0].values != NULL) {
-            if ((pva->pvaData[j].monitorData[0].values[0] < monitor->page[p].MaskMinimumValue) ||
-                (pva->pvaData[j].monitorData[0].values[0] > monitor->page[p].MaskMaximumValue)) {
-              if ((monitor->verbose) && (mask_alerts[p] != false)) {
-                fprintf(stdout, "%s -- No longer masking due to %s.\n", cur_time, monitor->page[p].MaskControlName);
-                fflush(stdout);
-              }
-              mask_alerts[p] = false;
-            } else {
-              if ((monitor->verbose) && (mask_alerts[p] != true)) {
-                fprintf(stdout, "%s -- Masking due to %s.\n", cur_time, monitor->page[p].MaskControlName);
-                fflush(stdout);
-              }
-              mask_alerts[p] = true;
-            }
-          } else {
-            //Not connected. Ignore mask
+    /* Check on every pass, not only when a value arrives: a lost PV sends none. */
+    pass = true;
+    first = -1;
+    if (monitor->verbose) {
+      t = time(NULL);
+      ptm = localtime(&t);
+      strftime(cur_time, 128, "%H:%M:%S", ptm);
+    }
+    j = mask_start;
+    for (p = 0; p < monitor->pages; p++) {
+      for (i = 0; i < monitor->page[p].pvMaskCount; i++) {
+        if (HaveCurrentValue(pva, j, lostPV)) {
+          if (!InRange(pva->pvaData[j].monitorData[0].values[0],
+                       monitor->page[p].MaskMinimumValue, monitor->page[p].MaskMaximumValue)) {
             if ((monitor->verbose) && (mask_alerts[p] != false)) {
-              fprintf(stdout, "%s -- Masking due to %s.\n", cur_time, monitor->page[p].MaskControlName);
+              fprintf(stdout, "%s -- No longer masking due to %s.\n", cur_time, monitor->page[p].MaskControlName);
               fflush(stdout);
             }
             mask_alerts[p] = false;
-          }
-          j++;
-        }
-      }
-
-      j = 0;
-      for (p = 0; p < monitor->pages; p++) {
-        if (mask_alerts[p]) {
-          j += monitor->page[p].pvCount;
-          continue;
-        }
-        for (i = 0; i < monitor->page[p].pvCount; i++) {
-          if (pva->isConnected[j] && pva->pvaData[j].numMonitorReadings > 0 &&
-              pva->pvaData[j].numMonitorElements > 0 &&
-              pva->pvaData[j].monitorData != NULL &&
-              pva->pvaData[j].monitorData[0].values != NULL) {
-            if ((pva->pvaData[j].monitorData[0].values[0] < monitor->page[p].MinimumValue[i]) ||
-                (pva->pvaData[j].monitorData[0].values[0] > monitor->page[p].MaximumValue[i])) {
-              pass = false;
-              if ((strcmp(firstPV, monitor->page[p].ControlName[i]) == 0) || (first == -1)) {
-                first = j;
-                desc = monitor->page[p].Description[i];
-                name = monitor->page[p].ControlName[i];
-              }
-            }
           } else {
-            //Not connected. Raise alarm
+            if ((monitor->verbose) && (mask_alerts[p] != true)) {
+              fprintf(stdout, "%s -- Masking due to %s.\n", cur_time, monitor->page[p].MaskControlName);
+              fflush(stdout);
+            }
+            mask_alerts[p] = true;
+          }
+        } else {
+          //Not connected. Ignore mask
+          if ((monitor->verbose) && (mask_alerts[p] != false)) {
+            fprintf(stdout, "%s -- No longer masking because %s is not connected.\n", cur_time, monitor->page[p].MaskControlName);
+            fflush(stdout);
+          }
+          mask_alerts[p] = false;
+        }
+        j++;
+      }
+    }
+
+    j = 0;
+    for (p = 0; p < monitor->pages; p++) {
+      if (mask_alerts[p]) {
+        for (i = 0; i < monitor->page[p].pvCount; i++)
+          HaveCurrentValue(pva, j++, lostPV);
+        continue;
+      }
+      for (i = 0; i < monitor->page[p].pvCount; i++) {
+        if (HaveCurrentValue(pva, j, lostPV)) {
+          if (!InRange(pva->pvaData[j].monitorData[0].values[0],
+                       monitor->page[p].MinimumValue[i], monitor->page[p].MaximumValue[i])) {
             pass = false;
             if ((strcmp(firstPV, monitor->page[p].ControlName[i]) == 0) || (first == -1)) {
               first = j;
               desc = monitor->page[p].Description[i];
               name = monitor->page[p].ControlName[i];
+              problem = "is out of range";
             }
           }
-          j++;
-        }
-      }
-
-      if (pass) {
-        firstPV[0] = 0;
-      }
-      if ((pass != prevState) || (first != prevFirst)) {
-        if (pass) {
-          rcParam.status = runControlLogMessage(rcParam.handle, (char *)"Running", NO_ALARM, &(rcParam.rcInfo));
-          if (rcParam.status != RUNCONTROL_OK) {
-            fprintf(stderr, "Error initializing run control.\n");
-            return (1);
-          }
-          prevFirst = -1;
-          if (monitor->verbose) {
-            fprintf(stdout, "%s -- All PVs in range.\n", cur_time);
-            fflush(stdout);
-          }
         } else {
-          rcParam.status = runControlLogMessage(rcParam.handle, desc, MINOR_ALARM, &(rcParam.rcInfo));
-          if (rcParam.status != RUNCONTROL_OK) {
-            fprintf(stderr, "Error initializing run control.\n");
-            return (1);
-          }
-          prevFirst = first;
-          if (monitor->verbose) {
-            fprintf(stdout, "%s -- Warning: %s is out of range. (%s)\n", cur_time, name, desc);
-            fflush(stdout);
+          //Not connected. Raise alarm
+          pass = false;
+          if ((strcmp(firstPV, monitor->page[p].ControlName[i]) == 0) || (first == -1)) {
+            first = j;
+            desc = monitor->page[p].Description[i];
+            name = monitor->page[p].ControlName[i];
+            problem = "is not connected";
           }
         }
-        prevState = pass;
+        j++;
       }
+    }
+
+    /* Without new values, keep the name that the callback may just have stored. */
+    if (pass && (count > 0 || init)) {
+      firstPV[0] = 0;
+    }
+    init = false;
+    if ((pass != prevState) || (first != prevFirst)) {
+      if (pass) {
+        rcParam.status = runControlLogMessage(rcParam.handle, (char *)"Running", NO_ALARM, &(rcParam.rcInfo));
+        if (rcParam.status != RUNCONTROL_OK) {
+          fprintf(stderr, "Error initializing run control.\n");
+          return (1);
+        }
+        prevFirst = -1;
+        if (monitor->verbose) {
+          fprintf(stdout, "%s -- All PVs in range.\n", cur_time);
+          fflush(stdout);
+        }
+      } else {
+        rcParam.status = runControlLogMessage(rcParam.handle, desc, MINOR_ALARM, &(rcParam.rcInfo));
+        if (rcParam.status != RUNCONTROL_OK) {
+          fprintf(stderr, "Error initializing run control.\n");
+          return (1);
+        }
+        prevFirst = first;
+        if (monitor->verbose) {
+          fprintf(stdout, "%s -- Warning: %s %s. (%s)\n", cur_time, name, problem, desc);
+          fflush(stdout);
+        }
+      }
+      prevState = pass;
     }
     pingStep++;
     if (pingStep == pingInterval) {

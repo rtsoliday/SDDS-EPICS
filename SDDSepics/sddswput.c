@@ -206,9 +206,8 @@ int main(int argc, char **argv) {
       }
       free(stringwaveform);
     } else {
-      if (ca_array_put(DataTypeToCaType(waveformDataType[i]), waveformLength[i],
-                       waveformCHID[i], waveformData[i]) != ECA_NORMAL) {
-        fprintf(stderr, "error: problem setting %s\n", waveformPV[i]);
+      if (!PutWaveformByDataType(waveformPV[i], waveformCHID[i], waveformDataType[i],
+                                 waveformLength[i], waveformData[i])) {
         ca_task_exit();
         exit(1);
       }
