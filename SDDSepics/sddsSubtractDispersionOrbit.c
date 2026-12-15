@@ -282,12 +282,12 @@ int main(int argc, char **argv) {
       case CLO_RESPONSE_FILE:
         if (scArg[i_arg].n_items != 2)
           bomb("invalid -responseFile syntax\n", NULL);
-        responseFile = scArg[i_arg].list[1];
+        SDDS_CopyString(&responseFile, scArg[i_arg].list[1]);
         break;
       case CLO_ID_SECTOR_FILE:
         if (scArg[i_arg].n_items != 2)
           bomb("invalid -IDsectorFile syntax\n", NULL);
-        IDsectorFile = scArg[i_arg].list[1];
+        SDDS_CopyString(&IDsectorFile, scArg[i_arg].list[1]);
         break;
       default:
         fprintf(stderr, "Unrecognized option given: %s.\n", scArg[i_arg].list[0]);
@@ -503,6 +503,9 @@ int main(int argc, char **argv) {
 #else
     oag_ca_pend_event(timeLeft, &sigint);
 #endif
+    /* oag_ca_pend_event returns at once after a SIGINT/SIGTERM, so stop here instead of looping without delay */
+    if (sigint)
+      break;
   }
 #ifdef USE_RUNCONTROL
   /* exit runcontrol */
