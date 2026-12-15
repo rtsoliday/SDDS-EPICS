@@ -63,6 +63,16 @@ ChangeLimit values are used with the \verb|-exitCondition| option.
                of PVs in the input. Qualifiers \verb|passValue| and \verb|failValue| set
                the values written for pass or fail. If it is not given, the number of
                failed tests is printed.
+               Without \verb|passValue| and \verb|failValue| the number of failed tests is
+               written to the PV, so 0 means pass. A reading that is NaN fails.
+
+               If a tested PV cannot be reached at the start, loses its connection or does not
+               reply in time, the test cannot be done. The program then writes the fail value
+               (1 without \verb|failValue|) and exits with status 1. When the program ends for
+               another reason, such as the end of \verb|-time|, a signal or the loss of the run
+               control record, the PV keeps the result of the last test. The program does not
+               check the age of that result, so an interlock also has to check that the program
+               is running.
   \item {\tt -time} --- required. Total time for testing process variables.
                Valid time units are seconds, minutes, hours, or days.
   \item {\tt -interval} --- optional. Desired time interval for testing; units are the

@@ -146,6 +146,10 @@ Writes values of process variables or devices to a binary SDDS file.
       The \verb+recover+ qualifier attempts to salvage a corrupted file.
       With \verb+toPage+, data are appended to the last page instead of
       creating a new page.
+      This applies to each output file separately: the logger appends to the files that exist
+      and starts the ones that do not. With \verb+-dailyFiles+ or \verb+-monthlyFiles+ it also
+      applies whenever the logger changes to another file. The columns of an existing
+      file may be in a different order.
   \item {\tt -sampleInterval=<real-value>[,<time-units>]} --- Specifies the interval between readings. The time
       interval is implemented with a call to usleep between calls to the control system.
       Because the calls to the control system may take up a significant amount of time, the average

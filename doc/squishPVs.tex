@@ -98,6 +98,9 @@ consists of a list of readback PVs and one corrector PV. The required column and
     \item {\tt CorrectorPV} --- String parameter of the corrector PV used in the correction group.
     \item {\tt Gain} --- Double parameter for factor by which to multiply the
                 value of the command line option \verb+stepSize+.
+    \item {\tt LowerLimit}, {\tt UpperLimit} --- Optional numeric parameters. Limits for the
+                corrector PV. They are used if \verb+LowerLimit+ is less than \verb+UpperLimit+.
+                A trial step that would pass a limit ends at the limit.
   \end{itemize}
 \end{itemize}
 \item \textbf{switches:}
@@ -141,6 +144,11 @@ consists of a list of readback PVs and one corrector PV. The required column and
   \item {\tt -runControlDescription={string=<string>|parameter=<string>}} ---
                     Specifies a run control description PV by name or parameter.
 \end{itemize}
+
+\item \textbf{interruption:}
+  If \verb+SIGINT+ (Ctrl-C) or \verb+SIGTERM+ arrives before the program has evaluated a trial
+  step, it returns that corrector to its previous value before it exits. Improvements already
+  found are kept.
 
 \item \textbf{see also:}
 \begin{itemize}

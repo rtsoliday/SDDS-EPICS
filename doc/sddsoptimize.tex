@@ -131,6 +131,11 @@ given in knob file, which contain following parameters and columns:
                 compose the knob.
     \item {\tt Gain} ---Optional double parameter. The value of each PV the knob contains \newline
                 is value(PV)=value(knob)*Gain*Weight(PV). When it is not given, set it to 1.
+    \item {\tt StepSize} --- Optional numeric parameter. The largest change of the knob
+                value in one step. Larger changes are divided into equal steps. When it is zero
+                or not given, the knob moves in one step. A negative value is an error.
+    \item {\tt WaitTime} --- Optional numeric parameter. The time in seconds to wait after each
+                of these steps. When it is not given, set it to 2.
     \item {\tt ControlType} --- Optional string parameter. Specifies the control type.
     \item {\tt ControlUnits}  --- Optional string parameter.
                  Specifies the units of control PVs.

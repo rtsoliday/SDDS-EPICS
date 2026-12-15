@@ -60,6 +60,26 @@ Advanced Photon Source.
   values of waveforms of different types in one file. Its save daemon marks PVs
   that did not reply with `CAError` and goes on when an IOC is lost. Its restore
   daemon reads waveform files again for every restore.
+- [`sddsexperiment`](doc/sddsexperiment.tex) and
+  [`sddsvexperiment`](doc/sddsvexperiment.tex) stop a ramp when they are
+  interrupted, instead of sending the remaining steps at once. They return the
+  variable PVs to their original values even if the output file cannot be
+  written. `delta_limit` now works with `relative_to_original`, `function` and
+  several cycles; previously the ramp started from a wrong value.
+- [`sddsoptimize`](doc/sddsoptimize.tex) moves knobs that have a `StepSize` to
+  the requested value. Previously they could end far from it.
+- [`squishPVs`](doc/squishPVs.tex) returns a corrector to its previous value
+  after a trial step that was cut short by a limit or interrupted.
+- [`sddslogger`](doc/sddslogger.tex) with `-append` no longer erases existing
+  output files if another one is missing, or when it changes files within a
+  day. Values stay in the right columns if an existing file has another column
+  order.
+- [`sddspvalogger`](doc/sddspvalogger.tex) writes all its rows when it ends or
+  changes files, also those not yet flushed. Trigger captures are complete if
+  midnight falls within them.
+- [`sddspvtest`](doc/sddspvtest.tex) writes the fail value to its output PV
+  if a tested PV cannot be read. Previously the PV kept its last value. A NaN
+  reading now fails the test.
 
 ## Repository layout
 

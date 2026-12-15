@@ -337,6 +337,9 @@ static char *criterionOption[CRITERIONOPTIONS] = {
 #define REP_PAUSE_GIVEN 0x004U
 
 volatile int sigint = 0;
+/* While a corrector is at a trial value, trialPVchid is set and trialPrevious is the value to return to */
+chid trialPVchid = NULL;
+double trialPrevious;
 
 int main(int argc, char **argv) {
   SCANNED_ARG *s_arg;
@@ -761,6 +764,8 @@ int main(int argc, char **argv) {
               startCurrent = group[iGroup].lowerLimit;
             }
           }
+          trialPrevious = lastStartCurrent;
+          trialPVchid = group[iGroup].PVchid;
           if (ca_put(DBR_DOUBLE, group[iGroup].PVchid, &startCurrent) != ECA_NORMAL) {
             fprintf(stderr, "CA error--unable to put corrector value\n");
             exit(1);
@@ -803,12 +808,14 @@ int main(int argc, char **argv) {
               improved = 1;
             }
             lastStartCurrent = startCurrent;
+            trialPVchid = NULL;
           } else {
             if (verbose)
               fprintf(stderr, "  %s not improved (%f went to %f)\n",
                       criterionOption[criterion], val0, val1);
             if (lastStartCurrent != startCurrent) {
-              startCurrent += stepSize * group[iGroup].gain;
+              /* the trial step may have been cut short by a limit, so do not compute this from stepSize */
+              startCurrent = lastStartCurrent;
               if (ca_put(DBR_DOUBLE, group[iGroup].PVchid, &startCurrent) != ECA_NORMAL) {
                 fprintf(stderr, "CA error--unable to put corrector value\n");
                 exit(1);
@@ -817,6 +824,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "CA error--unable to get corrector value\n");
                 exit(1);
               }
+              trialPVchid = NULL;
               if (settlingTime) {
 #ifdef USE_RUNCONTROL
                 if (rcParam.PV) {
@@ -831,6 +839,7 @@ int main(int argc, char **argv) {
                   exit(1);
               }
             }
+            trialPVchid = NULL;
             improved = 0;
             break;
           }
@@ -862,6 +871,8 @@ int main(int argc, char **argv) {
               startCurrent = group[iGroup].lowerLimit;
             }
           }
+          trialPrevious = lastStartCurrent;
+          trialPVchid = group[iGroup].PVchid;
           if (ca_put(DBR_DOUBLE, group[iGroup].PVchid, &startCurrent) != ECA_NORMAL) {
             fprintf(stderr, "CA error--unable to put corrector value\n");
             exit(1);
@@ -904,12 +915,13 @@ int main(int argc, char **argv) {
               improved = 1;
             }
             lastStartCurrent = startCurrent;
+            trialPVchid = NULL;
           } else {
             if (verbose)
               fprintf(stderr, "  %s not improved (%f went to %f)\n",
                       criterionOption[criterion], val0, val1);
             if (lastStartCurrent != startCurrent) {
-              startCurrent -= stepSize * group[iGroup].gain;
+              startCurrent = lastStartCurrent;
               if (ca_put(DBR_DOUBLE, group[iGroup].PVchid, &startCurrent) != ECA_NORMAL) {
                 fprintf(stderr, "CA error--unable to put corrector value\n");
                 exit(1);
@@ -918,6 +930,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "CA error--unable to get corrector value\n");
                 exit(1);
               }
+              trialPVchid = NULL;
               if (settlingTime) {
 #ifdef USE_RUNCONTROL
                 if (rcParam.PV) {
@@ -932,6 +945,7 @@ int main(int argc, char **argv) {
                   exit(1);
               }
             }
+            trialPVchid = NULL;
             improved = 0;
             break;
           }
@@ -1297,6 +1311,7 @@ void sigint_interrupt_handler(int sig) {
 
 void rc_interrupt_handler(void) {
   int ca = 1;
+  double readback;
 #ifndef EPICS313
   if (ca_current_context() == NULL)
     ca = 0;
@@ -1304,6 +1319,15 @@ void rc_interrupt_handler(void) {
     ca_attach_context(ca_current_context());
 #endif
   if (ca) {
+    if (trialPVchid) {
+      /* the program is ending before it could decide whether the trial value is an improvement */
+      fprintf(stderr, "Returning %s to %f\n", ca_name(trialPVchid), trialPrevious);
+      /* the reply to the read shows that the IOC has handled the write */
+      if (ca_put(DBR_DOUBLE, trialPVchid, &trialPrevious) != ECA_NORMAL ||
+          ca_get(DBR_DOUBLE, trialPVchid, &readback) != ECA_NORMAL || ca_pend_io(5.0) != ECA_NORMAL)
+        fprintf(stderr, "CA error--unable to return %s to its previous value\n", ca_name(trialPVchid));
+      trialPVchid = NULL;
+    }
 #ifdef USE_RUNCONTROL
     if (rcParam.PV) {
       rcParam.status = runControlExit(rcParam.handle, &(rcParam.rcInfo));

@@ -126,6 +126,7 @@ typedef struct {
 typedef struct
 {
   double original_value, step_size, value, set_value, last_value;
+  double first_value; /* value at the start of each cycle, set by setupForInitialRamping */
   double *valueFromFile;
   long valuesFromFile;
   VARIABLESPEC VariableSpec;
@@ -817,11 +818,6 @@ void do_experiment(EXECUTESPEC *Execute, VARIABLE_DATA *VariableData, long Varia
                                        (counter[j].Variables + 1) * sizeof(*counter[j].VariableData));
     counter[j].VariableData[counter[j].Variables] = VariableData + i;
     counter[j].Variables += 1;
-    if (VariableData[i].valuesFromFile) {
-      VariableData[i].last_value = VariableData[i].valueFromFile[0];
-    } else {
-      VariableData[i].last_value = VariableData[i].VariableSpec.initial_value;
-    }
   }
   for (i = 0; i < SystemCalls; i++) {
     if ((j = SystemCallData[i].SystemCallSpec.index_number) < 0 || j >= counters)
@@ -1264,6 +1260,9 @@ void do_experiment(EXECUTESPEC *Execute, VARIABLE_DATA *VariableData, long Varia
         fflush(FPINFO);
       }
       doRampPVs(globalRampSteps, globalRampPause, flags & (FL_VERYVERBOSE | FL_VERBOSE), pendIOtime);
+      /* ramps made because of delta_limit start from here, not from the end of the last cycle */
+      for (i = 0; i < Variables; i++)
+        VariableData[i].last_value = VariableData[i].first_value;
     } else if (flags & FL_VERYVERBOSE) {
       fprintf(FPINFO, "pretending to ramp PVs to initial values:\n");
       showRampPVs(FPINFO, pendIOtime);
@@ -1867,6 +1866,9 @@ void set_variable_values(COUNTER *counter, long counters, long flags, long allow
 		}
 		oag_ca_pend_event(counter[i].VariableData[j]->VariableSpec.delta_pause, &sigint);
 	      }
+	      /* The pauses return at once after a signal, so stop here instead of sending the rest of the ramp */
+	      if (sigint)
+		exit(1);
 	    }
             if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
               fprintf(stderr, "Error trying to put value for %s\n",
@@ -1885,6 +1887,8 @@ void set_variable_values(COUNTER *counter, long counters, long flags, long allow
       /* need some substep pause here!
            */
       oag_ca_pend_event(counter[i].substep_pause, &sigint);
+      if (sigint)
+        exit(1);
 #ifdef DEBUG
       fprintf(FPINFO, "Substep completed\n");
       fflush(FPINFO);
@@ -2242,15 +2246,16 @@ void rc_interrupt_handler(void) {
   if (ca)
     ca_attach_context(ca_current_context());
 #endif
-  if (table_active && !table_written) {
-    if (!SDDS_UpdatePage(&SDDS_table, 0) || !SDDS_Terminate(&SDDS_table))
-      SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
-  }
   if (ca) {
     /* Exit during a dry run must not undo another client's changes. */
     if (counter_global && counters_global && !(globalFlags & FL_DRY_RUN))
       reset_initial_variable_values(counter_global, counters_global, FL_VERYVERBOSE | globalFlags, 10.0);
     ca_task_exit();
+  }
+  /* Close the file last: an error here, such as a full disk, ends the program */
+  if (table_active && !table_written) {
+    if (!SDDS_UpdatePage(&SDDS_table, 0) || !SDDS_Terminate(&SDDS_table))
+      SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
   }
 }
 
@@ -2456,6 +2461,7 @@ void setupForInitialRamping(COUNTER *counter, long counters, unsigned flags, dou
 	rpn_clear();
       } else if (counter[i].VariableData[j]->VariableSpec.relative_to_original)
         value += counter[i].VariableData[j]->original_value;
+      counter[i].VariableData[j]->first_value = value;
       if (counter[i].VariableData[j]->VariableSpec.is_knob) {
 	for (k=0; k<counter[i].VariableData[j]->knob.PVs;k++) {
 	  /* knob PVs are always set relative to their original values, consistent with the main stepping loop */

@@ -144,6 +144,8 @@ The only variables that don't have default values in general are string variable
         double readback_tolerance = 0
         long readback_attempts = 10
         long reset_to_original = 1
+        double delta_limit = 0
+        double delta_pause = 1
 &end
 \end{verbatim}
     \item {\verb+control_name+} --- Required. Process variable name to vary.
@@ -233,6 +235,13 @@ The only variables that don't have default values in general are string variable
     \item {\verb+reset_to_original+} --- Optional. A value of 1 means
                 that the variable is reset to its original value when the
                 experiment terminates normally or abnormally.
+    \item {\verb+delta_limit+} --- Optional. If greater than zero, a change of the variable between two
+                points of the experiment that is larger than this value is made in equal steps
+                no larger than {\verb+delta_limit+}. It does not apply to the change from the original value
+                to the first point, nor to the return to the original value. Those follow the
+                ramp fields of the \verb+execute+ command.
+    \item {\verb+delta_pause+} --- Optional. Number of seconds to pause after each step made because of
+                {\verb+delta_limit+}.
   \end{itemize}
 
 \begin{latexonly}
@@ -555,6 +564,12 @@ In addition, some time columns and parameters are defined:
   \item {\verb+-comment=<string value>+} --- provides the comment, which will be written to the output file as parameter.
   \item {\verb+-scalars=<filename>+} --- reads additional scalar process variables from the specified file.
 \end{itemize}
+
+\item \textbf{interruption:}
+  \verb+SIGINT+ (Ctrl-C) and \verb+SIGTERM+ stop the experiment, also in the middle of
+  a ramp that uses \verb+delta_limit+ or \verb+substeps+. The program then returns the variable PVs to their original
+  values, except those with \verb+reset_to_original=0+, and exits with status 1. The same
+  happens if the output file cannot be written.
 
 \item \textbf{see also:}
 \begin{itemize}

@@ -311,7 +311,10 @@ typedef struct
   double *glitch_transitionThreshold;
   short *glitch_transitionDirection;
   double *glitch_transitionLastValue;
-  int32_t glitch_step;
+  int64_t circularbuffer_count; //Samples stored so far. Unlike step, this is not reset when a new file is started
+  int64_t glitch_sample;        //Number of the sample that triggered, counted from 1. -1 if ready for a new trigger
+  bool glitch_pending;          //A capture was triggered but has not been written yet
+  bool pageStarted;             //The current file has a page that rows are added to
   long double glitch_time;
   int32_t *glitch_triggerIndex;
   int32_t *glitch_alarmIndex;
@@ -843,6 +846,7 @@ int main(int argc, char *argv[]) {
 
     //Verify PV types that may have just connected for the first time
     if (VerifyPVTypes(&pva, &logger) == 1) {
+      CloseFiles(SDDS_table, &pva, &logger);
       return (1);
     }
 
@@ -866,6 +870,7 @@ int main(int argc, char *argv[]) {
           ((pvaStrobe != NULL) && (pvaStrobe->numNotConnected))) {
         if (logger.onerrorindex == ONERROR_EXIT) {
           fprintf(stdout, "Exiting due to PV connection error.\n");
+          CloseFiles(SDDS_table, &pva, &logger);
           return (1);
         } else {
           if (logger.verbose) {
@@ -926,6 +931,11 @@ int main(int argc, char *argv[]) {
       return (1);
     }
   } //End Main Loop
+
+  //Write the capture that was still waiting for samples after the trigger
+  if (logger.glitch_pending && (WriteGlitchPage(SDDS_table, &pva, &logger) == 1)) {
+    return (1);
+  }
 
   //Close SDDS file
   if ((logger.verbose) && (logger.onePv_OutputDirectory == NULL)) {
@@ -1167,6 +1177,7 @@ long WriteHeaders(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger)
   }
   logger->outputRow[0] = 0;
   logger->outputPage[0] = -1;
+  logger->pageStarted = false;
 
   if (logger->n_rows == -1) {
     logger->scalarsAsColumns = true;
@@ -1214,11 +1225,9 @@ long WriteHeaders(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger)
       fprintf(stderr, "error: File %s already exists.\n", logger->outputfile);
       return (1);
     }
-  } else {
-    logger->append = false;
   }
 
-  if (logger->append) {
+  if (logger->append && fexists(logger->outputfile)) {
     if (!SDDS_CheckFile(logger->outputfile)) {
       if (!SDDS_RecoverFile(logger->outputfile, RECOVERFILE_VERBOSE)) {
         fprintf(stderr, "error: Unable to append to corrupted file\n");
@@ -1233,6 +1242,7 @@ long WriteHeaders(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger)
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         return (1);
       }
+      logger->pageStarted = true;
     } else {
       if (!SDDS_InitializeAppend(sdds, logger->outputfile)) {
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
@@ -1577,6 +1587,7 @@ void StoreDataIntoCircularBuffers(PVA_OVERALL *pva, LOGGER_DATA *logger) {
       }
     }
   }
+  logger->circularbuffer_count++;
   logger->circularbuffer_index++;
   if (logger->circularbuffer_index == logger->circularbuffer_length) {
     logger->circularbuffer_index = 0;
@@ -3513,10 +3524,6 @@ bool PassesInhibitPVA(PVA_OVERALL *pvaInhibit, LOGGER_DATA *logger) {
 long StartPages(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
   long j;
   int64_t rows;
-  static bool pageStarted = false;
-  if (logger->step == 0) {
-    pageStarted = false;
-  }
   if (logger->onePv_OutputDirectory != NULL) {
     for (j = 0; j < pva->numPVs; j++) {
       if (logger->expectScalarArray[j] && !logger->treatScalarArrayAsScalar[j]) {
@@ -3540,14 +3547,14 @@ long StartPages(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
         logger->outputPage[j]++;
       }
     }
-  } else if ((logger->scalarsAsColumns == false) || ((pageStarted == false) && (logger->append == false))) {
+  } else if ((logger->scalarsAsColumns == false) || (logger->pageStarted == false)) {
     if (!SDDS_StartPage(&(SDDS_table[0]), logger->n_rows)) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
       return (1);
     }
     logger->outputRow[0] = 0;
     logger->outputPage[0]++;
-    pageStarted = true;
+    logger->pageStarted = true;
   }
   return (0);
 }
@@ -3646,6 +3653,12 @@ long CloseFiles(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
       }
     }
   } else {
+    //Write the rows added since the last flush. Glitch pages are always written in full.
+    if (logger->scalarsAsColumns && logger->pageStarted && !logger->trigFileSet &&
+        !SDDS_UpdatePage(&(SDDS_table[0]), FLUSH_TABLE)) {
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+      result = 1;
+    }
     if (!SDDS_Terminate(&(SDDS_table[0]))) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
       result = 1;
@@ -3859,7 +3872,10 @@ void InitializeVariables(LOGGER_DATA *logger) {
   logger->glitch_glitchScript = NULL;
   logger->glitch_transitionThreshold = NULL;
   logger->glitch_transitionDirection = NULL;
-  logger->glitch_step = -1;
+  logger->circularbuffer_count = 0;
+  logger->glitch_sample = -1;
+  logger->glitch_pending = false;
+  logger->pageStarted = false;
   logger->circularbufferDouble = NULL;
   logger->circularbufferLongDouble = NULL;
   logger->circularbufferString = NULL;
@@ -4820,26 +4836,22 @@ long WatchInput(LOGGER_DATA *logger) {
 }
 
 long WriteGlitchPage(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logger) {
-  int64_t n, count, i, j, length, n_rows, stepOffset;
+  int64_t n, count, i, j, length, n_rows, samplesBefore;
   int32_t result;
   SDDS_TABLE *sdds;
   sdds = &(SDDS_table[0]);
 
-  if (logger->glitch_step > logger->circularbuffer_before) {
-    length = logger->circularbuffer_before + 1 + logger->step - logger->glitch_step;
-    n = logger->circularbuffer_index;
-    for (i = 0; i < logger->circularbuffer_length - length; i++) {
-      n++;
-      if (n == logger->circularbuffer_length) {
-        n = 0;
-      }
-    }
-    stepOffset = logger->circularbuffer_before;
-  } else {
-    length = 1 + logger->step;
-    n = 0;
-    stepOffset = logger->glitch_step;
+  //The capture ends with the latest sample in the circular buffer
+  samplesBefore = logger->glitch_sample - 1;
+  if (samplesBefore > logger->circularbuffer_before) {
+    samplesBefore = logger->circularbuffer_before;
   }
+  length = samplesBefore + 1 + logger->circularbuffer_count - logger->glitch_sample;
+  n = logger->circularbuffer_index - length;
+  if (n < 0) {
+    n += logger->circularbuffer_length;
+  }
+  logger->glitch_pending = false;
 
   if (logger->scalarsAsColumns) {
     n_rows = length;
@@ -4902,7 +4914,7 @@ long WriteGlitchPage(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logg
       result = SDDS_SetRowValues(sdds, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE, count,
                                  logger->caErrorsIndex, (int32_t)(logger->circularbufferDouble[pva->numPVs][n][0]),
                                  logger->timeIndex, (double)(logger->circularbufferLongDouble[n]),
-                                 logger->stepIndex, (int32_t)(count - stepOffset),
+                                 logger->stepIndex, (int32_t)(count - samplesBefore),
                                  logger->timeofdayIndex, (float)(logger->circularbufferDouble[pva->numPVs + 1][n][0]),
                                  logger->dayofmonthIndex, (float)(logger->circularbufferDouble[pva->numPVs + 2][n][0]),
                                  -1);
@@ -4927,7 +4939,7 @@ long WriteGlitchPage(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, LOGGER_DATA *logg
       result = SDDS_SetParameters(sdds, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE,
                                   logger->caErrorsIndex, (int32_t)(logger->circularbufferDouble[pva->numPVs][n][0]),
                                   logger->timeIndex, (double)(logger->circularbufferLongDouble[n]),
-                                  logger->stepIndex, (int32_t)(count - stepOffset),
+                                  logger->stepIndex, (int32_t)(count - samplesBefore),
                                   logger->timeofdayIndex, (float)(logger->circularbufferDouble[pva->numPVs + 1][n][0]),
                                   logger->dayofmonthIndex, (float)(logger->circularbufferDouble[pva->numPVs + 2][n][0]),
                                   -1);
@@ -5014,27 +5026,28 @@ long GlitchLogicRoutines(SDDS_TABLE *SDDS_table, PVA_OVERALL *pva, PVA_OVERALL *
     StoreDataIntoCircularBuffers(pva, logger);
 
     //Write out glitch data
-    if ((logger->glitch_step > 0) && (logger->step - logger->glitch_step == logger->circularbuffer_after)) {
+    if (logger->glitch_pending && (logger->circularbuffer_count - logger->glitch_sample == logger->circularbuffer_after)) {
       //Write pages here
       if (WriteGlitchPage(SDDS_table, pva, logger) == 1) {
         return (1);
       }
     }
     //Reset for next glitch
-    if ((logger->glitch_step > 0) && (logger->step - logger->glitch_step >= logger->circularbuffer_after)) {
+    if ((logger->glitch_sample > 0) && (logger->circularbuffer_count - logger->glitch_sample >= logger->circularbuffer_after)) {
       if (logger->currentTime - logger->glitch_time >= logger->defaultHoldoffTime) {
-        logger->glitch_step = -1;
+        logger->glitch_sample = -1;
       }
     }
 
-    if (((logger->glitch_step < 0) || ((logger->autoHoldoff == false) && (logger->currentTime - logger->glitch_time >= logger->defaultHoldoffTime))) && (CheckGlitchPVA(pvaGlitch, logger) == true)) {
-      if (logger->glitch_step > 0) {
+    if (((logger->glitch_sample < 0) || ((logger->autoHoldoff == false) && (logger->currentTime - logger->glitch_time >= logger->defaultHoldoffTime))) && (CheckGlitchPVA(pvaGlitch, logger) == true)) {
+      if (logger->glitch_pending) {
         //Write pages here. Only partial data was captured prior to a new glitch event
         if (WriteGlitchPage(SDDS_table, pva, logger) == 1) {
           return (1);
         }
       }
-      logger->glitch_step = logger->step;
+      logger->glitch_sample = logger->circularbuffer_count;
+      logger->glitch_pending = true;
       logger->glitch_time = logger->currentTime;
       for (i = 0; i < pvaGlitch->numPVs; i++) {
         logger->glitch_triggered[i] = logger->glitch_triggeredTemp[i];

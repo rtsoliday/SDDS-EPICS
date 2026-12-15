@@ -368,6 +368,7 @@ typedef struct
 {
   char *filename, *origOutputFile;
   long *ReadbackIndex;
+  double StartTime, StartHour, StartDay; /* when the file was started, which may be long ago for an appended file */
 } OUTPUTFILENAME;
 
 typedef struct
@@ -522,6 +523,11 @@ void getStringValuesOfEnumPV(struct event_handler_args event);
 long CheckEnumCACallbackStatus(ENUM_PV *enumPV, double pendIOTime);
 long WaitForEnumCallbacks(ENUM_PV *enumPV, long enumPVs, double pendIOTime);
 
+void openOutputFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input, long append,
+                    long appendToPage, long recover, long Precision, long flushInterval, long datastrobeUsed,
+                    long disconnect, long minimal, short highTimePrecision, int64_t *firstRow);
+void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input,
+                         long appendToPage, long recover, long flushInterval, long disconnect, int64_t *firstRow);
 void startMonitorFile(SDDS_DATASET *output_page, char *outputfile, long Precision,
                       long n_variables, char **ReadbackNames, char **DeviceNames, char **ReadbackUnits,
                       double *StartTime, double *StartDay, double *StartHour, double *StartJulianDay,
@@ -561,7 +567,7 @@ int main(int argc, char **argv) {
   SCANNED_ARG *s_arg;
   INPUTFILENAME *input = NULL;
   OUTPUTFILENAME *output = NULL;
-  SDDS_DATASET *input_page, *output_page, original_page;
+  SDDS_DATASET *input_page, *output_page;
   long i_arg, optionCode, TimeUnits, NStep, steps_set, verbose, singleShot, totalTimeSet,
     Precision, onerrorindex, generations,
     dailyFiles, enforceTimeLimit, offsetTimeOfDay, numFiles, fileSwitch, i, j,
@@ -569,17 +575,17 @@ int main(int argc, char **argv) {
     LogInterval, LogStep, errorFound, dailyFilesVerbose,
     monthlyFiles, monthlyFilesVerbose,
     inhibit, append, appendToPage, recover, erase, flushStep, flushInterval;
-  int32_t generationsDigits, generationsRowLimit, NColumnNames;
+  int32_t generationsDigits, generationsRowLimit;
   int64_t *initialOutputRow;
   double SampleTimeInterval, TotalTime, pendIOtime,
     generationsTimeLimit, *CondScaleFactor = NULL, *CondLowerLimit = NULL, *CondUpperLimit = NULL,
-                          *CondHoldoff = NULL, *CondDataBuffer = NULL, HourNow, DayNow, StartTime, RunStartTime, StartJulianDay, StartDay,
-                          StartYear, StartMonth, StartHour, generationsTimeStop, ElapsedTime, LastHour, LastDay,
+                          *CondHoldoff = NULL, *CondDataBuffer = NULL, HourNow, DayNow, StartTime, RunStartTime, RowTime,
+                          generationsTimeStop, ElapsedTime, LastHour, LastDay,
                           EpochTime, TimeOfDay, DayOfMonth, SampleTimeToExecute, SampleTimeToWait, factor, RunTime, PingTime;
   long double LEpochTime;
   unsigned long CondMode, dummyFlags, appendFlags, dailyFilesFlags, monthlyFilesFlags;
   char *precision_string, *onerror, *CondFile, *generationsDelimiter, **CondDeviceName = NULL,
-                                                                      **CondReadMessage = NULL, *TimeStamp, answer[256], **ColumnNames, *ptr;
+                                                                      **CondReadMessage = NULL, answer[256], *ptr;
   chid *CondCHID = NULL;
   char *onePvOutputDirectory = NULL;
   long minimal = 0;
@@ -1178,8 +1184,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: File %s already exists.\n", output[i].filename);
         return (1);
       }
-    } else {
-      append = 0;
     }
   }
 
@@ -1287,109 +1291,20 @@ int main(int argc, char **argv) {
     fprintf(stdout, "Note: will %s disconnecting files\n",
             doDisconnect ? "be" : "not be");
   for (i = 0; i < numFiles; i++) {
-    if (append) {
-      if (!SDDS_CheckFile(output[i].filename)) {
-        if (recover) {
-          fprintf(stderr, "warning: file %s is corrupted--reconstructing before appending--some data may be lost.\n", output[i].filename);
-          if (runSddsconvertRecover(output[i].filename) != 0)
-            SDDS_Bomb("unable to recover corrupted SDDS file before appending");
-        } else {
-          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-          SDDS_Bomb("unable to get data from existing file---try -append=recover (may truncate file)");
-        }
-      }
-      /* compare columns of output file to ReadbackNames column in input file */
-      if (!SDDS_InitializeInput(&original_page, output[i].filename)) {
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-        return (1);
-      }
-      {
-        const char *parameters[] = {"PageTimeStamp", NULL};
-        if (!checkNonEnumOutputColumns(&original_page) ||
-            !checkNonEnumInputs(&original_page, NULL, parameters))
-          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      }
-      ColumnNames = (char **)SDDS_GetColumnNames(&original_page, &NColumnNames);
-      for (j = 0; j < input[i].n_variables; j++) {
-        if (-1 == match_string(input[i].ReadbackNames[j], ColumnNames, NColumnNames, EXACT_MATCH)) {
-          printf("ReadbackName %s doesn't match any columns in output file.\n", input[i].ReadbackNames[j]);
-          return (1);
-        }
-      }
-      for (j = 0; j < NColumnNames; j++) {
-        if (-1 == match_string(ColumnNames[j], input[i].ReadbackNames, input[i].n_variables, EXACT_MATCH)) {
-          if (-1 == match_string(ColumnNames[j], AuxiliaryColumnNames, NAuxiliaryColumnNames, EXACT_MATCH)) {
-            printf("Column %s in output doesn't match any ReadbackName value "
-                   "in input file.\n",
-                   ColumnNames[j]);
-            return (1);
-          }
-        }
-      }
-      SDDS_FreeStringArray(ColumnNames, NColumnNames);
-      if ((SDDS_ReadPage(&original_page)) != 1) {
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-        SDDS_Bomb("unable to get data from existing file---try -append=recover");
-      }
-      if (!SDDS_GetParameterAsDouble(&original_page, "StartHour", &StartHour) ||
-          !SDDS_GetParameterAsDouble(&original_page, "StartDayOfMonth", &StartDay) ||
-          !SDDS_GetParameterAsDouble(&original_page, "StartTime", &StartTime))
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      StartDay += StartHour / 24.0;
-      if (appendToPage) {
-        if (!SDDS_Terminate(&original_page)) {
-          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-          return (1);
-        }
-        if (!SDDS_InitializeAppendToPage(&output_page[i], output[i].filename, 1,
-                                         &initialOutputRow[i])) {
-          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-          return (1);
-        }
-      } else {
-        if (!SDDS_InitializeAppend(&output_page[i], output[i].filename) ||
-            !SDDS_StartTable(&output_page[i], flushInterval) ||
-            !SDDS_CopyParameters(&output_page[i], &original_page) ||
-            !SDDS_Terminate(&original_page)) {
-          SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-          return (1);
-        }
-      }
-      getTimeBreakdown(&RunStartTime, NULL, NULL, NULL, NULL, NULL, &TimeStamp);
-      if (SDDS_CHECK_OKAY == SDDS_CheckParameter(&output_page[i], "PageTimeStamp", NULL, SDDS_STRING, NULL)) {
-        if (!SDDS_SetParameters(&output_page[i], SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
-                                "PageTimeStamp", TimeStamp, NULL))
-          SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
-      }
-    } else {
-      /*start new file */
-      if (verbose)
-        fprintf(stdout, "Starting new file (output %ld) %s\n", i, output[i].filename);
-      startMonitorFile(&output_page[i], output[i].filename, Precision, input[i].n_variables,
-                       input[i].ReadbackNames, input[i].DeviceNames, input[i].ReadbackUnits, &StartTime,
-                       &StartDay, &StartHour, &StartJulianDay, &StartMonth,
-                       &StartYear, &TimeStamp, input[i].DoublePrecision,
-                       input[i].enumPV, input[i].enumPVs, flushInterval,
-                       datastrobeTriggerPresent,
-                       doDisconnect, minimal, highTimePrecision);
-      RunStartTime = StartTime;
-    }
+    if (verbose)
+      fprintf(stdout, "Starting output %ld, file %s\n", i, output[i].filename);
+    openOutputFile(&output_page[i], &output[i], &input[i], append, appendToPage, recover, Precision, flushInterval,
+                   datastrobeTriggerPresent, doDisconnect, minimal, highTimePrecision, &initialOutputRow[i]);
   }
   if (verbose)
     fprintf(stdout, "Done starting files\n");
+  RunStartTime = getTimeInSecs();
+  StartTime = output[numFiles - 1].StartTime;
 
-  if (offsetTimeOfDay && totalTimeSet && (StartHour * 3600.0 + TotalTime - 24.0 * 3600.0) > 0.5 * TotalTime) {
-    StartHour -= 24;
-  }
-
-  for (i = 0; i < numFiles; i++) {
-    if (!(output[i].ReadbackIndex = malloc(sizeof(*output[i].ReadbackIndex) * input[i].n_variables)))
-      bomb("Memory allocation failure\n", NULL);
-    for (j = 0; j < input[i].n_variables; j++) {
-      if ((output[i].ReadbackIndex[j] = SDDS_GetColumnIndex(&output_page[i], input[i].ReadbackNames[j])) < 0) {
-        fprintf(stderr, "Unable to retrieve index for column %s\n", input[i].ReadbackNames[j]);
-        return (1);
-      }
+  if (offsetTimeOfDay && totalTimeSet) {
+    for (i = 0; i < numFiles; i++) {
+      if ((output[i].StartHour * 3600.0 + TotalTime - 24.0 * 3600.0) > 0.5 * TotalTime)
+        output[i].StartHour -= 24;
     }
   }
 
@@ -1625,17 +1540,14 @@ int main(int argc, char **argv) {
       flushStep = 0;
       currentFile = 0;
       for (i = 0; i < numFiles; i++) {
-        outputRow[i] = 0;
 #ifdef DEBUG
         fprintf(stdout, "Starting file %s\n", output[i].filename);
 #endif
-        startMonitorFile(&output_page[i], output[i].filename, Precision, input[i].n_variables,
-                         input[i].ReadbackNames, input[i].DeviceNames, input[i].ReadbackUnits, &StartTime,
-                         &StartDay, &StartHour, &StartJulianDay, &StartMonth,
-                         &StartYear, &TimeStamp, input[i].DoublePrecision,
-                         input[i].enumPV, input[i].enumPVs, flushInterval,
-                         datastrobeTriggerPresent, doDisconnect, minimal, highTimePrecision);
+        openOutputFile(&output_page[i], &output[i], &input[i], append, appendToPage, recover, Precision, flushInterval,
+                       datastrobeTriggerPresent, doDisconnect, minimal, highTimePrecision, &initialOutputRow[i]);
+        outputRow[i] = initialOutputRow[i];
       }
+      StartTime = output[numFiles - 1].StartTime;
     }
     if (inhibit &&
         QueryInhibitDataCollection(InhibitPV, &inhibitID, InhibitPendIOTime, 0)) {
@@ -1847,8 +1759,7 @@ int main(int argc, char **argv) {
       /* terminate after this pass through loop */
       NStep = Step;
     }
-    TimeOfDay = StartHour + ElapsedTime / 3600.0;
-    DayOfMonth = StartDay + ElapsedTime / 86400.0;
+    RowTime = highTimePrecision ? (double)LEpochTime : EpochTime;
     if (verbose) {
       printf("Step %ld. Reading devices at %f seconds.\n", Step, ElapsedTime);
       fflush(stdout);
@@ -1888,6 +1799,8 @@ int main(int argc, char **argv) {
         errorFound = 1;
       }
       if (!minimal) {
+        TimeOfDay = output[i].StartHour + (RowTime - output[i].StartTime) / 3600.0;
+        DayOfMonth = output[i].StartDay + (RowTime - output[i].StartTime) / 86400.0;
         if (!SDDS_SetRowValues(&output_page[i], SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow[i],
                                "Step", Step,
                                "TimeOfDay", (float)TimeOfDay,
@@ -2473,6 +2386,123 @@ long getScalarMonitorDataLocal(char ***DeviceName, char ***ReadMessage,
   if (MessageColumnName)
     free(MessageColumnName);
   return 1;
+}
+
+/**
+ * @brief Opens an output file at startup or when the logger changes to a new file.
+ *
+ * With -append an existing file is appended to, and only a missing one is started.
+ * This is decided for each file, because the others may still have to be kept.
+ *
+ * @param firstRow Returns the index of the first new row in the current page.
+ */
+void openOutputFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input, long append,
+                    long appendToPage, long recover, long Precision, long flushInterval, long datastrobeUsed,
+                    long disconnect, long minimal, short highTimePrecision, int64_t *firstRow) {
+  long j;
+  double StartJulianDay, StartMonth, StartYear;
+  char *TimeStamp;
+
+  if (append && fexists(output->filename)) {
+    appendToMonitorFile(output_page, output, input, appendToPage, recover, flushInterval, disconnect, firstRow);
+  } else {
+    startMonitorFile(output_page, output->filename, Precision, input->n_variables,
+                     input->ReadbackNames, input->DeviceNames, input->ReadbackUnits, &output->StartTime,
+                     &output->StartDay, &output->StartHour, &StartJulianDay, &StartMonth,
+                     &StartYear, &TimeStamp, input->DoublePrecision,
+                     input->enumPV, input->enumPVs, flushInterval,
+                     datastrobeUsed, disconnect, minimal, highTimePrecision);
+    *firstRow = 0;
+  }
+
+  /* An appended file may have its columns in another order than a new one, so look them up for each file */
+  if (!output->ReadbackIndex &&
+      !(output->ReadbackIndex = malloc(sizeof(*output->ReadbackIndex) * input->n_variables)))
+    bomb("Memory allocation failure\n", NULL);
+  for (j = 0; j < input->n_variables; j++) {
+    if ((output->ReadbackIndex[j] = SDDS_GetColumnIndex(output_page, input->ReadbackNames[j])) < 0) {
+      fprintf(stderr, "Unable to retrieve index for column %s\n", input->ReadbackNames[j]);
+      exit(1);
+    }
+  }
+}
+
+/**
+ * @brief Opens an existing output file so that new rows are added to it.
+ *
+ * Ends the program, leaving the file unchanged, if the columns do not match the input file.
+ *
+ * @param firstRow Returns the index of the first new row in the current page.
+ */
+void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input,
+                         long appendToPage, long recover, long flushInterval, long disconnect, int64_t *firstRow) {
+  SDDS_DATASET original_page;
+  const char *parameters[] = {"PageTimeStamp", NULL};
+  char **ColumnNames, *TimeStamp;
+  int32_t NColumnNames;
+  long j;
+
+  if (!SDDS_CheckFile(output->filename)) {
+    if (recover) {
+      fprintf(stderr, "warning: file %s is corrupted--reconstructing before appending--some data may be lost.\n", output->filename);
+      if (runSddsconvertRecover(output->filename) != 0)
+        SDDS_Bomb("unable to recover corrupted SDDS file before appending");
+    } else {
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+      SDDS_Bomb("unable to get data from existing file---try -append=recover (may truncate file)");
+    }
+  }
+  /* compare columns of output file to ReadbackNames column in input file */
+  if (!SDDS_InitializeInput(&original_page, output->filename) ||
+      !checkNonEnumOutputColumns(&original_page) ||
+      !checkNonEnumInputs(&original_page, NULL, parameters))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  ColumnNames = (char **)SDDS_GetColumnNames(&original_page, &NColumnNames);
+  for (j = 0; j < input->n_variables; j++) {
+    if (-1 == match_string(input->ReadbackNames[j], ColumnNames, NColumnNames, EXACT_MATCH)) {
+      printf("ReadbackName %s doesn't match any columns in output file.\n", input->ReadbackNames[j]);
+      exit(1);
+    }
+  }
+  for (j = 0; j < NColumnNames; j++) {
+    if (-1 == match_string(ColumnNames[j], input->ReadbackNames, input->n_variables, EXACT_MATCH) &&
+        -1 == match_string(ColumnNames[j], AuxiliaryColumnNames, NAuxiliaryColumnNames, EXACT_MATCH)) {
+      printf("Column %s in output doesn't match any ReadbackName value "
+             "in input file.\n",
+             ColumnNames[j]);
+      exit(1);
+    }
+  }
+  SDDS_FreeStringArray(ColumnNames, NColumnNames);
+  if ((SDDS_ReadPage(&original_page)) != 1) {
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+    SDDS_Bomb("unable to get data from existing file---try -append=recover");
+  }
+  if (!SDDS_GetParameterAsDouble(&original_page, "StartHour", &output->StartHour) ||
+      !SDDS_GetParameterAsDouble(&original_page, "StartDayOfMonth", &output->StartDay) ||
+      !SDDS_GetParameterAsDouble(&original_page, "StartTime", &output->StartTime))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  output->StartDay += output->StartHour / 24.0;
+  *firstRow = 0;
+  if (appendToPage) {
+    if (!SDDS_Terminate(&original_page) ||
+        !SDDS_InitializeAppendToPage(output_page, output->filename, 1, firstRow))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  } else {
+    if (!SDDS_InitializeAppend(output_page, output->filename) ||
+        !SDDS_StartTable(output_page, flushInterval) ||
+        !SDDS_CopyParameters(output_page, &original_page) ||
+        !SDDS_Terminate(&original_page))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  }
+  if (SDDS_CHECK_OKAY == SDDS_CheckParameter(output_page, "PageTimeStamp", NULL, SDDS_STRING, NULL)) {
+    getTimeBreakdown(NULL, NULL, NULL, NULL, NULL, NULL, &TimeStamp);
+    if (!SDDS_SetParameters(output_page, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
+                            "PageTimeStamp", TimeStamp, NULL))
+      SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
+  }
+  if (disconnect && !SDDS_DisconnectFile(output_page))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
 }
 
 void startMonitorFile(SDDS_DATASET *output_page, char *outputfile, long Precision,

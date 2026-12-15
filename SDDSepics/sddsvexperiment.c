@@ -1003,6 +1003,9 @@ void set_variable_values(COUNTER *counter, long counters, long flags, long allow
           SDDS_Bomb("too many timeout errors");
       }
       oag_ca_pend_event(counter[i].substep_pause, &sigint);
+      /* The pauses return at once after a signal, so stop here instead of sending the other substeps */
+      if (sigint)
+        exit(1);
     }
   }
 }
@@ -1228,14 +1231,15 @@ void rc_interrupt_handler(void) {
   if (ca)
     ca_attach_context(ca_current_context());
 #endif
-  if (table_active && !table_written) {
-    if (!SDDS_WriteTable(&SDDS_table) || !SDDS_Terminate(&SDDS_table))
-      SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
-  }
   if (ca) {
     if (counter_global)
       reset_initial_variable_values(counter_global, counters_global, FL_VERYVERBOSE | globalFlags, 10.0);
     ca_task_exit();
+  }
+  /* Close the file last: an error here, such as a full disk, ends the program */
+  if (table_active && !table_written) {
+    if (!SDDS_WriteTable(&SDDS_table) || !SDDS_Terminate(&SDDS_table))
+      SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
   }
 }
 

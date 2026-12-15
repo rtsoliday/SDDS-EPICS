@@ -619,6 +619,12 @@ Many time parameters are defined:
   \item {\verb+-describeInput+} --- Prints out the list of namelist commands and fields of the input file.
 \end{itemize}
 
+\item \textbf{interruption:}
+  \verb+SIGINT+ (Ctrl-C) and \verb+SIGTERM+ stop the experiment, also in the middle of
+  a ramp that uses \verb+substeps+. The program then returns the variable PVs to their original
+  values, except those with \verb+reset_to_original=0+, and exits with status 1. The same
+  happens if the output file cannot be written.
+
 \item \textbf{see also:}
 \begin{itemize}
   \item \progref{sddsexperiment}

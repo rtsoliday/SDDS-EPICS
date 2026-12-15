@@ -113,6 +113,8 @@ int runControlPingWhileSleep(double sleepTime);
 long getInputInfo(char ***ControlName, double **MaximumValue, double **MinimumValue, 
                   char **Monitor, double **ChangeLimit, long *pvNumber, char *inputFile);
 void EventHandler(struct event_handler_args event);
+void sddspvtest_exception_handler(struct exception_handler_args args);
+void setOutputToFail(chid outputID, long failValue, double pendIOtime);
 
 #if defined(vxWorks)
 void sddsPVtestDeleteHook(WIND_TCB *pTcb);
@@ -143,6 +145,7 @@ typedef struct
   char *inputFile, *pvOutput;
   int argc;
   volatile int sigint;
+  volatile int caException; /* set by sddspvtest_exception_handler */
   char **argv;
   long *usrValue;
 } SDDSPVTEST_GLOBAL;
@@ -268,7 +271,7 @@ Link date: "__DATE__
     return (1);
   }
 #endif
-  ca_add_exception_event(oag_ca_exception_handler, NULL);
+  ca_add_exception_event(sddspvtest_exception_handler, NULL);
 
 #if !defined(vxWorks)
   SDDS_RegisterProgramName("sddspvtest");
@@ -705,6 +708,8 @@ Link date: "__DATE__
       }
 #  endif
 #endif
+      if (setOutput)
+        setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
       return (1);
     }
     sddspvtestGlobal->usrValue[j] = j;
@@ -717,6 +722,8 @@ Link date: "__DATE__
 #  endif
 #endif
     fprintf(stderr, "error (sddspvtest): problem doing search for some PVs\n");
+    if (setOutput)
+      setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
     return (1);
   }
   /*Double check to ensure PV connection exists*/
@@ -735,8 +742,11 @@ Link date: "__DATE__
       result++;
     }
   }
-  if (result)
+  if (result) {
+    if (setOutput)
+      setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
     return (1);
+  }
 #ifdef USE_LOGDAEMON
 #  ifdef USE_RUNCONTROL
   if (sddspvtestGlobal->useLogDaemon && sddspvtestGlobal->rcParam.PV)
@@ -861,6 +871,8 @@ Link date: "__DATE__
 #  endif
 #endif
         fprintf(stderr, "error (sddspvtest): no connection to %s\n", sddspvtestGlobal->ControlName[j]);
+        if (setOutput)
+          setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
         return (1);
       }
       /*Get all PV values first time through, after that only get PV values that are not monitored*/
@@ -875,6 +887,8 @@ Link date: "__DATE__
 #  endif
 #endif
           fprintf(stderr, "error (sddspvtest): problem doing get for %s\n", sddspvtestGlobal->ControlName[j]);
+          if (setOutput)
+            setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
           return (1);
         }
         if (sddspvtestGlobal->ReferenceValue[j] == DBL_MAX && sddspvtestGlobal->CurrentValue[j] != DBL_MAX &&
@@ -894,8 +908,15 @@ Link date: "__DATE__
 #  endif
 #endif
         fprintf(stderr, "error (sddspvtest): problem doing getting the values for some PVs\n");
+        if (setOutput)
+          setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
         return (1);
       }
+    }
+    if (sddspvtestGlobal->caException) {
+      if (setOutput)
+        setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
+      return (1);
     }
     /*Check if all PVs pass test*/
     for (j = 0; j < sddspvtestGlobal->pvNumber; j++) {
@@ -909,9 +930,13 @@ Link date: "__DATE__
 #  endif
 #endif
         fprintf(stderr, "error (sddspvtest): no value returned in time for %s\n", sddspvtestGlobal->ControlName[j]);
+        if (setOutput)
+          setOutputToFail(outputID, outputValuesGiven ? outputFailValue : 1, pendIOtime);
         return (1);
       }
-      if (sddspvtestGlobal->CurrentValue[j] > sddspvtestGlobal->MaximumValue[j] ||
+      /* NaN fails too: it compares false with both limits */
+      if (isnan(sddspvtestGlobal->CurrentValue[j]) ||
+          sddspvtestGlobal->CurrentValue[j] > sddspvtestGlobal->MaximumValue[j] ||
           sddspvtestGlobal->CurrentValue[j] < sddspvtestGlobal->MinimumValue[j]) {
         if (verbose)
           fprintf(stderr, "%s: Out of range:  %s  %e\n", getHourMinuteSecond(), sddspvtestGlobal->ControlName[j], sddspvtestGlobal->CurrentValue[j]);
@@ -1349,6 +1374,36 @@ void sddsPVtestDeleteHook(void)
     }
   }
 #endif
+}
+
+/**
+ * @brief Reports a Channel Access exception and tells the main loop to stop.
+ *
+ * Unlike oag_ca_exception_handler this does not end the program, because the output PV
+ * has to be set to the fail value first.
+ */
+void sddspvtest_exception_handler(struct exception_handler_args args) {
+  fprintf(stderr, "error (sddspvtest): %s (%s)\n", ca_message(args.stat),
+          args.chid ? ca_name(args.chid) : (args.ctx ? args.ctx : "no PV"));
+  sddspvtestGlobal->caException = 1;
+}
+
+/**
+ * @brief Sets the output PV to the fail value because the test PVs could not be read.
+ *
+ * Without this the output PV would keep the result of the last test, possibly a pass.
+ * The value is read back, because the reply shows that the IOC has handled the write.
+ */
+void setOutputToFail(chid outputID, long failValue, double pendIOtime) {
+  dbr_long_t value = failValue, readback;
+
+  sddspvtestGlobal->caException = 0;
+  if (ca_put(DBR_LONG, outputID, &value) != ECA_NORMAL ||
+      ca_get(DBR_LONG, outputID, &readback) != ECA_NORMAL ||
+      ca_pend_io(pendIOtime) != ECA_NORMAL || sddspvtestGlobal->caException)
+    fprintf(stderr, "error (sddspvtest): unable to set %s to the fail value %ld\n", ca_name(outputID), failValue);
+  else
+    fprintf(stderr, "%s set to the fail value %ld\n", ca_name(outputID), failValue);
 }
 
 void EventHandler(struct event_handler_args event) {

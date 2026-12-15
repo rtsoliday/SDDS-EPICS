@@ -63,7 +63,7 @@ Glitch Logger Options:
   \item {\tt -pendIOtime=<value>} --- maximum time to wait for PV responses.
   \item {\tt -watchInput} --- watches the input file and exits if it changes (including changes to a symlink target). If \verb|-triggerFile| is in use, the trigger file is also watched. This option does not reload files in-place; instead it is intended for use with an external supervisor script that restarts the logger when a change is detected. When used in conjunction with the run control feature, an automated script can be used to restart the logger cleanly.
   \item {\tt -monitorMode=[randomTimedTrigger]} --- use monitor mode; optional value randomizes trigger timing.
-  \item {\tt -append} --- append to an existing output file.
+  \item {\tt -append} --- append to an existing output file. With \verb|-dailyFiles| or \verb|-monthlyFiles| this also applies whenever the logger changes to another file.
   \item {\tt -overwrite} --- overwrite an existing output file.
   \item {\tt -sampleInterval=<real-value>[,<time-units>]} --- interval between readings.
   \item {\tt -dataStrobePV=<PVname>,<provider>[,notTimeValue][,holdoff=<seconds>]} --- use a PV as a data strobe with optional holdoff.
@@ -81,11 +81,12 @@ Glitch Logger Options:
   \item {\tt -runControlDescription=string=<string>} --- description for the run-control record.
   \item {\tt -verbose} --- print progress messages.
   \item {\tt -logInterval=<integer-value>} --- average this many samples before writing.
-  \item {\tt -flushInterval=<integer-value>} --- force a file flush after this many samples.
+  \item {\tt -flushInterval=<integer-value>} --- force a file flush after this many samples. The remaining samples are written when the logger ends, including after SIGINT or SIGTERM, and when it changes to another file.
   \item {\tt -onePvPerFile=<dirName>} --- write each PV to a separate file in the given directory.
   \item {\tt -triggerFile=<filename>} --- read glitch trigger definitions from an SDDS file.
   \item {\tt -circularBuffer=[before=<number>,][after=<number>]} --- samples to retain before and after a trigger.
   The default is zero samples before and zero samples after, so only the trigger sample is written.
+  Samples that are skipped, for example by \verb|-conditions|, are not counted. If a new file is started between the trigger and the last sample, the whole capture is written to the new file. If the logger ends before the last sample, it writes the samples taken so far.
   \item {\tt -delay=<steps>} --- delay reading after a trigger (not yet implemented).
   \item {\tt -holdoffTime=<seconds>} --- minimum time between triggers.
   \item {\tt -autoHoldoff} --- compute holdoff time from post-trigger samples.

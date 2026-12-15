@@ -2373,8 +2373,8 @@ void setupOutputFile(SDDS_DATASET *outTable, COMMON_PARAM *param, char *outputFi
 }
 
 long SetKnobValue(KNOB *knob, double pValue) {
-  double gain, value;
-  long i, n, steps=0, stepSize=0, j;
+  double gain, start, stepSize;
+  long i, n, steps, j;
 
   gain = knob->gain;
   n = knob->variables;
@@ -2398,12 +2398,12 @@ long SetKnobValue(KNOB *knob, double pValue) {
     }
   } else {
     /*ramp the knobs with stepSize limit */
-    steps = fabs(pValue - knob->value)/knob->stepSize+0.5;
-    stepSize = (pValue - knob->value)/steps;
+    start = knob->value;
+    steps = ceil(fabs(pValue - start)/knob->stepSize);
+    stepSize = (pValue - start)/steps;
     for (j=0; j<steps; j++) {
-      value = knob->value + (j+1)*stepSize;
       for (i=0; i<n; i++) {
-	knob->values[i] += gain * value * (knob->Weight[i]);
+	knob->values[i] += gain * stepSize * (knob->Weight[i]);
 	if (param->verbose) {
 	  fprintf(stdout, "step %ld, %s     %lf\n", j+1, knob->ControlPV[i], knob->values[i]);
 	}
@@ -2412,8 +2412,11 @@ long SetKnobValue(KNOB *knob, double pValue) {
 	fprintf(stderr, "Problem in writing knob %s value.\n", knob->knobName);
 	return 1;
       }
-      /*wait pause time */
-      ca_pend_event(knob->rampPause);
+      /* keep this up to date, because later moves are relative to it */
+      knob->value = start + (j+1)*stepSize;
+      /*wait pause time. ca_pend_event would wait forever if given 0 */
+      if (knob->rampPause > 0)
+        ca_pend_event(knob->rampPause);
     }
   }
   
@@ -2478,7 +2481,7 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
   SDDS_DATASET inSet;
   long i, matchIndex, j, variables, i_knob, k;
   char *knobName;
-  double gain, stepSize=0, rampPause=2.0;
+  double gain, stepSize, rampPause;
   short Weight = 0, Sector = 0;
   int32_t pageCode;
 
@@ -2488,6 +2491,9 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
   if (knobFiles <= 0)
     return 0;
   for (i = 0; i < knobFiles; i++) {
+    /* do not use the values of the previous file if this one has none */
+    stepSize = 0;
+    rampPause = 2.0;
     if (!SDDS_InitializeInput(&inSet, knobFile[i])) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
       exit(1);
@@ -2530,6 +2536,8 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
 	if (!SDDS_GetParameterAsDouble(&inSet, "StepSize", &stepSize)) {
 	  SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
 	}
+	if (!(stepSize>=0))
+	  SDDS_Bomb("The StepSize parameter in the knob file must not be negative");
       }
       control->Knob[j].stepSize = stepSize;
       if (SDDS_CheckParameter(&inSet, "WaitTime", NULL, SDDS_ANY_NUMERIC_TYPE, NULL)==SDDS_CHECK_OKAY) {
