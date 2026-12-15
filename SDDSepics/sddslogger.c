@@ -358,6 +358,8 @@ typedef struct
   double *ScaleFactors, *DeadBands, *values, *baselineValues;
   double *averageValues; /* sums of the samples until AverageSamples() is called */
   long *samplesRead;     /* number of samples in each sum */
+  long logStep;          /* number of samples taken for the next row, up to the log interval */
+  short unsavedRows;     /* nonzero if rows were added since the output file was last updated */
   chid *channelID;
   long enumPVs;
   ENUM_PV *enumPV;
@@ -516,6 +518,7 @@ static char *AuxiliaryColumnNames[NAuxiliaryColumnNames] = {
 long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double pendIOTime);
 void AverageSamples(INPUTFILENAME *input);
 void ClearSamples(INPUTFILENAME *input);
+static char *MakeRolloverFilename(char *rootname, long monthly, long withoutNumber, long digits, char *delimiter, long timetag);
 
 long getScalarMonitorDataLocal(char ***DeviceName, char ***ReadMessage,
                                char ***ReadbackName, char ***ReadbackUnits,
@@ -575,7 +578,7 @@ int main(int argc, char **argv) {
     Precision, onerrorindex, generations,
     dailyFiles, enforceTimeLimit, offsetTimeOfDay, numFiles, fileSwitch, i, j,
     conditions, newFileCountdown, Step, *outputRow, outRow, CAerrors,
-    LogInterval, LogStep, errorFound, dailyFilesVerbose,
+    LogInterval, errorFound, newPeriod, changedFiles, readyFiles, dailyFilesVerbose,
     monthlyFiles, monthlyFilesVerbose,
     inhibit, append, appendToPage, recover, erase, flushStep, flushInterval;
   int32_t generationsDigits, generationsRowLimit;
@@ -1096,7 +1099,7 @@ int main(int argc, char **argv) {
   for (i = 0; i < numFiles; i++)
     initialOutputRow[i] = 0;
 
-  if (append || erase) {
+  if (append) {
     generationsDigits = 0;
     generationsDelimiter = NULL;
   }
@@ -1136,14 +1139,14 @@ int main(int argc, char **argv) {
     } else if (dailyFiles) {
       output[i].filename =
         MakeDailyGenerationFilename(output[i].origOutputFile,
-                                    generationsDigits, generationsDelimiter, timetag);
+                                    erase ? 0 : generationsDigits, generationsDelimiter, timetag);
       if (dailyFilesVerbose)
         fprintf(stdout, "New generation file started: %s\n",
                 output[i].filename);
     } else if (monthlyFiles) {
       output[i].filename =
         MakeMonthlyGenerationFilename(output[i].origOutputFile,
-                                      generationsDigits, generationsDelimiter, timetag);
+                                      erase ? 0 : generationsDigits, generationsDelimiter, timetag);
       if (monthlyFilesVerbose)
         fprintf(stdout, "New generation file started: %s\n",
                 output[i].filename);
@@ -1315,12 +1318,14 @@ int main(int argc, char **argv) {
   else
     newFileCountdown = -1;
 
-  LogStep = flushStep = 0;
+  flushStep = 0;
   SampleTimeToExecute = getTimeInSecs() - SampleTimeInterval;
   generationsTimeStop = getTimeInSecs() + generationsTimeLimit;
   outRow = 0;
-  for (i = 0; i < numFiles; i++)
+  for (i = 0; i < numFiles; i++) {
     outputRow[i] = initialOutputRow[i];
+    input[i].unsavedRows = 0;
+  }
 
   if (datastrobeTriggerPresent) {
     fprintf(stdout, "setup trigger...\n");
@@ -1450,9 +1455,8 @@ int main(int argc, char **argv) {
     LastDay = DayNow;
     makeTimeBreakdown(getTimeInSecs(), NULL, &DayNow, &HourNow, NULL, NULL, NULL, NULL);
 
-    if ((dailyFiles && HourNow < LastHour) ||
-        ((generationsTimeLimit > 0 || generationsRowLimit) && !newFileCountdown) ||
-        (monthlyFiles && DayNow < LastDay)) {
+    newPeriod = (dailyFiles && HourNow < LastHour) || (monthlyFiles && DayNow < LastDay);
+    if (newPeriod || ((generationsTimeLimit > 0 || generationsRowLimit) && !newFileCountdown)) {
       /* must start a new file */
       for (i = 0; i < numFiles; i++) {
 #ifdef DEBUG
@@ -1470,6 +1474,7 @@ int main(int argc, char **argv) {
 #endif
         if (!SDDS_Terminate(&output_page[i]))
           SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+        input[i].unsavedRows = 0;
 #ifdef DEBUG
         fprintf(stdout, "File terminated\n");
 #endif
@@ -1512,8 +1517,8 @@ int main(int argc, char **argv) {
           if (output[i].filename)
             free(output[i].filename);
           output[i].filename =
-            MakeDailyGenerationFilename(output[i].origOutputFile,
-                                        generationsDigits, generationsDelimiter, timetag);
+            MakeRolloverFilename(output[i].origOutputFile, 0, erase && newPeriod,
+                                 generationsDigits, generationsDelimiter, timetag);
         }
         if (dailyFilesVerbose)
           for (i = 0; i < numFiles; i++)
@@ -1532,8 +1537,8 @@ int main(int argc, char **argv) {
           if (output[i].filename)
             free(output[i].filename);
           output[i].filename =
-            MakeMonthlyGenerationFilename(output[i].origOutputFile,
-                                          generationsDigits, generationsDelimiter, timetag);
+            MakeRolloverFilename(output[i].origOutputFile, 1, erase && newPeriod,
+                                 generationsDigits, generationsDelimiter, timetag);
         }
         if (monthlyFilesVerbose)
           for (i = 0; i < numFiles; i++)
@@ -1670,14 +1675,13 @@ int main(int argc, char **argv) {
 
     CAerrors = ReadScalarValuesModified(input, numFiles, pendIOtime);
     for (i = 0; i < numFiles; i++)
-      /* LogStep is 0 for the first of the samples averaged for a row. */
-      input[i].rowCAerrors = input[i].CAerrors + (LogStep ? input[i].rowCAerrors : 0);
+      /* logStep is 0 for the first of the samples averaged for a row. */
+      input[i].rowCAerrors = input[i].CAerrors + (input[i].logStep ? input[i].rowCAerrors : 0);
     if (CAerrors != 0) {
       if (onerrorindex == ONERROR_USEZERO) {
       } else if (onerrorindex == ONERROR_SKIPROW) {
         for (i = 0; i < numFiles; i++)
           ClearSamples(&input[i]);
-        LogStep = 0;
         if (datastrobeTriggerPresent) {
           epicsMutexLock(datastrobeTriggerMutex);
           datastrobeTrigger.datalogged = 1;
@@ -1691,20 +1695,26 @@ int main(int argc, char **argv) {
       }
     }
 
+    /* A file without changes gets no row, but it does not stop the rows of the other files. */
+    changedFiles = readyFiles = 0;
     for (i = 0; i < numFiles; i++) {
       if (outRow && input[i].DeadBands &&
           !OutsideDeadBands(input[i].values, input[i].baselineValues, input[i].DeadBands, input[i].n_variables)) {
-        if (verbose) {
-          printf("Step %ld---changes not outside deadbands---continuing\n", Step);
-          fflush(stdout);
-        }
-        break;
+        ClearSamples(&input[i]);
+      } else {
+        changedFiles++;
+        if (++input[i].logStep >= LogInterval)
+          readyFiles++;
       }
     }
-    if (i != numFiles) {
-      for (i = 0; i < numFiles; i++)
-        ClearSamples(&input[i]);
-      LogStep = 0;
+    if (verbose && changedFiles != numFiles) {
+      if (changedFiles)
+        printf("Step %ld---changes not outside deadbands for %ld of %ld files\n", Step, numFiles - changedFiles, numFiles);
+      else
+        printf("Step %ld---changes not outside deadbands---continuing\n", Step);
+      fflush(stdout);
+    }
+    if (!changedFiles) {
       if (datastrobeTriggerPresent) {
         epicsMutexLock(datastrobeTriggerMutex);
         datastrobeTrigger.datalogged = 1;
@@ -1760,8 +1770,7 @@ int main(int argc, char **argv) {
       printf("Step %ld. Reading devices at %f seconds.\n", Step, ElapsedTime);
       fflush(stdout);
     }
-    LogStep++;
-    if (LogStep != LogInterval) {
+    if (!readyFiles) {
       continue;
     }
     if (datastrobeTriggerPresent) {
@@ -1774,6 +1783,8 @@ int main(int argc, char **argv) {
     }
 
     for (i = 0; i < numFiles; i++) {
+      if (input[i].logStep < LogInterval)
+        continue;
       AverageSamples(&input[i]);
 
       if (highTimePrecision) {
@@ -1884,11 +1895,14 @@ int main(int argc, char **argv) {
       if (input[i].DeadBands)
         /* use the last values as the new set of baseline values */
         SWAP_PTR(input[i].averageValues, input[i].baselineValues);
+      ClearSamples(&input[i]);
+      outputRow[i]++;
+      input[i].unsavedRows = 1;
+      /* All files are changed together, when the one with the most rows reaches the limit. */
+      if (generationsRowLimit)
+        newFileCountdown = MIN(newFileCountdown, generationsRowLimit - (long)(outputRow[i] - initialOutputRow[i]));
     }
     outRow++;
-    for (i = 0; i < numFiles; i++)
-      outputRow[i]++;
-    --newFileCountdown;
     if (generationsTimeLimit > 0 && getTimeInSecs() > generationsTimeStop)
       newFileCountdown = 0;
     flushStep++;
@@ -1906,6 +1920,9 @@ int main(int argc, char **argv) {
         fflush(stdout);
       }
       for (i = currentFile; i < numFiles; i++) {
+        if (!input[i].unsavedRows)
+          continue;
+        input[i].unsavedRows = 0;
         if (doDisconnect && !SDDS_ReconnectFile(&output_page[i]))
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
         if (!SDDS_UpdatePage(&output_page[i], FLUSH_TABLE))
@@ -1958,9 +1975,6 @@ int main(int argc, char **argv) {
             }
           */
     }
-    for (i = 0; i < numFiles; i++)
-      ClearSamples(&input[i]);
-    LogStep = 0;
 
     if (watchInput) {
       filestat_failed = 0;
@@ -2131,6 +2145,7 @@ void FreeInputFiles(INPUTFILENAME *input, long numFiles) {
  */
 void ClearSamples(INPUTFILENAME *input) {
   long i;
+  input->logStep = 0;
   for (i = 0; i < input->n_variables; i++) {
     input->averageValues[i] = 0;
     input->samplesRead[i] = 0;
@@ -2394,6 +2409,28 @@ long getScalarMonitorDataLocal(char ***DeviceName, char ***ReadMessage,
   if (MessageColumnName)
     free(MessageColumnName);
   return 1;
+}
+
+/**
+ * @brief Makes the name of the next daily or monthly output file.
+ *
+ * -erase applies to the file that the logger starts with. Later files must not replace a file that
+ * exists, because it can have the rows that were logged before.
+ *
+ * @param monthly Nonzero for the name of a monthly file, 0 for that of a daily one.
+ * @param withoutNumber Nonzero to leave out the generation number if there is no file with that name.
+ * @return Allocated file name.
+ */
+static char *MakeRolloverFilename(char *rootname, long monthly, long withoutNumber, long digits, char *delimiter, long timetag) {
+  char *(*makeFilename)(char *, long, char *, long) = monthly ? MakeMonthlyGenerationFilename : MakeDailyGenerationFilename;
+  char *filename;
+  if (withoutNumber) {
+    filename = makeFilename(rootname, 0, NULL, timetag);
+    if (!fexists(filename))
+      return filename;
+    free(filename);
+  }
+  return makeFilename(rootname, digits, delimiter, timetag);
 }
 
 /**

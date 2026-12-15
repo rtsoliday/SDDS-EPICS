@@ -127,7 +127,7 @@ The output file contains parameters, arrays, and columns.
   \item {\tt -append[=recover]} --- Specifies appending to the file <output> if it exists already. If the recover qualifier is given, recovery of a corrupted file is attempted using sddsconvert, at the risk of loss of some of the data already in the file.
   \item {\tt -eraseFile} --- Specifies erasing the file <output> if it exists already.
   \item {\tt -generations[=digits=<integer>][,delimiter=<string>]} --- Specifies use of file generations.  The output is sent to the file <output>-<N>, where <N> is the smallest positive integer such that the file does not already exist.   By default, four digits are used for formatting <N>, so that the first generation number is 0001.
-  \item {\tt -dailyFiles} --- The output is sent to the file <output>-YYYY-JJJ-MMDD.<N>, where YYYY=year, JJJ=Julian day, and MMDD=month+day.  A new file is started after midnight.
+  \item {\tt -dailyFiles} --- The output is sent to the file <output>-YYYY-JJJ-MMDD.<N>, where YYYY=year, JJJ=Julian day, and MMDD=month+day.  A new file is started after midnight. Its first rows have the present value of each process variable.
   \item {\tt -pendEventTime=<seconds>} --- Specifies the CA pend event time, in seconds.  The default is 10.
   \item {\tt -durations} --- Specifies including state duration and previous row reference data in output.
   \item {\tt -connectTimeout=<seconds>} --- Specifies maximum time in seconds to wait for a connection before issuing an error message. 60 is the default.
@@ -142,7 +142,7 @@ The output file contains parameters, arrays, and columns.
   \item {\tt -watchInput} --- Watches the input file and exits if it changes or is removed.
   \item {\tt -runControlPV=string=<string>,pingTimeout=<value>} --- Specifies a run control PV name and optional ping timeout.
   \item {\tt -runControlDescription=string=<string>} --- Specifies a run control PV description record.
-  \item {\tt -sddslogger} --- Writes the output file in \verb+sddslogger+ column format.
+  \item {\tt -sddslogger} --- Writes the output file in \verb+sddslogger+ column format. Each row has the logged value and the latest values of all other process variables. A process variable that has not been connected yet has 0 or an empty string.
   \item {\tt -noToleranceMinLimit} --- Disables the default minimum change limit when logging values.
 \end{itemize}
 

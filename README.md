@@ -121,6 +121,23 @@ Advanced Photon Source.
   value, and sends nothing. Previously it wrote another number. The other
   PVAccess programs that write PVs do the same. On Windows, `-charArray` no
   longer sets scalar PVs to 0.
+- [`sddslogger`](doc/sddslogger.tex) applies `DeadBand` to each output file
+  separately. Previously one file without changes stopped the rows of all files.
+  Files of the same run can now have different numbers of rows; use `Time` or
+  `Step` to match them. With `-erase`, the files started by `rowlimit` and
+  `timelimit` no longer overwrite the ones written before on the same day or in
+  the same month. They get a number instead.
+- [`sddslogonchange`](doc/sddslogonchange.tex) with `-sddslogger` writes the
+  present value of every PV in each row. PVs that had not changed since the start
+  were written as 0. The first rows of a new daily file had the same error, and
+  now also contain the whole waveform of waveform PVs.
+- [`sddsmonitor`](doc/sddsmonitor.tex) with `-dailyFiles` no longer loses the
+  rows that `-updateinterval` keeps in memory at midnight, and no longer stops if
+  midnight comes between the rows that follow a trigger.
+- [`sddsimagemonitor`](doc/sddsimagemonitor.tex) with `-flushSteps` above 1
+  writes every image. Previously each page had the first image of the group.
+- `BPS16monitor` treats a disconnected PV as a channel access error. Previously
+  it wrote the last waveform again as new data.
 
 ## Repository layout
 

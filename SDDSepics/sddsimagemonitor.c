@@ -1545,13 +1545,13 @@ int writeOutputFile(SDDS_DATASET *outTable, short singleColumn, PAGE_DATA *page_
       }
       /*set colulmn*/
       if (singleColumn) {
-        if (!SDDS_SetColumnFromDoubles(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, page_data->image_data[i], rows, 0))
+        if (!SDDS_SetColumnFromDoubles(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, page_data[page].image_data[i], rows, 0))
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
       } else {
-        if (!SDDS_SetColumn(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, page_data->index[i], rows, 0))
+        if (!SDDS_SetColumn(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, page_data[page].index[i], rows, 0))
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
         for (j = 0; j < dim1[i]; j++) {
-          if (!SDDS_SetColumnFromDoubles(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, &(page_data->image_data[i][j * rows]), rows, j + 1))
+          if (!SDDS_SetColumnFromDoubles(outTable, SDDS_SET_BY_INDEX | SDDS_PASS_BY_REFERENCE, &(page_data[page].image_data[i][j * rows]), rows, j + 1))
             SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
         }
       }

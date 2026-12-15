@@ -1675,11 +1675,13 @@ int main(int argc, char **argv) {
       if ((dailyFiles && HourNow < LastHour) ||
           (generations && (generationsTimeLimit > 0 || generationsRowLimit) &&
            !newFileCountdown)) {
-        /* must start a new file */
-        if (!SDDS_Terminate(&output_page)) {
+        /* must start a new file, once the rows in memory are in the old one */
+        if ((SDDSFlushNeeded && !SDDS_UpdatePage(&output_page, FLUSH_TABLE)) ||
+            !SDDS_Terminate(&output_page)) {
           SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
           return (1);
         }
+        SDDSFlushNeeded = 0;
         if (generations) {
           /* user-specified generation files */
           char *ptr;
@@ -2035,11 +2037,13 @@ int main(int argc, char **argv) {
       if ((dailyFiles && HourNow < LastHour) ||
           (generations && (generationsTimeLimit > 0 || generationsRowLimit) &&
            !newFileCountdown)) {
-        /* must start a new file */
-        if (!SDDS_Terminate(&output_page)) {
+        /* must start a new file, once the rows in memory are in the old one */
+        if ((SDDSFlushNeeded && !SDDS_UpdatePage(&output_page, FLUSH_TABLE)) ||
+            !SDDS_Terminate(&output_page)) {
           SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
           return (1);
         }
+        SDDSFlushNeeded = 0;
         if (generations) {
           /* user-specified generation files */
           char *ptr;
@@ -2061,13 +2065,14 @@ int main(int argc, char **argv) {
             MakeDailyGenerationFilename(origOutputFile, generationsDigits, generationsDelimiter, 0);
         if (verbose)
           fprintf(stderr, "New file %s started\n", outputfile);
-        outputRow = 0;
+        /* the first page gets the rest of the rows after a trigger, if any are still to come */
+        row = 0;
         startMonitorFile(&output_page, outputfile, glitchRequest, glitchChannels,
                          alarmTrigRequest, alarmTrigChannels, Precision,
                          n_variables, ReadbackNames, DeviceNames, ReadbackUnits,
                          &StartTime, &StartDay, &StartHour, &StartJulianDay, &StartMonth,
                          &StartYear, &TimeStamp, commentParameter, commentText, comments,
-                         updateInterval);
+                         MAX(updateInterval, glitchAfter));
       }
       if (inhibit) {
         if (QueryInhibitDataCollection(InhibitPV, &inhibitID, InhibitPendIOTime, 0)) {

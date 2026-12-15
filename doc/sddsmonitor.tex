@@ -156,6 +156,7 @@ Many time-related parameters are defined in the output file:
                 to the day for which the bulk of the data is taken.
   \item {\tt -watchInput} --- Exits if the input file is modified while monitoring is in progress.
   \item {\tt -updateinterval=<integer-value>} --- Number of read steps before each output file update.
+                Rows that are still in memory are written before a new file is started.
   \item {\tt -verbose} --- Prints out a message when data is taken.
   \item {\verb+-singleshot[=noprompt|stdout]+} --- A single read is prompted at the terminal
                 and initiated by a \verb+<cr>+ key press. The time interval is disabled.

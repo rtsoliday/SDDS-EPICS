@@ -73,6 +73,10 @@ Writes values of process variables or devices to a binary SDDS file.
     \item {\tt DoublePrecision} --- Optional long column. If value is non-zero the process variable
           will be logged as a double-precision number.  Otherwise it will be logged as a single-precision
           number.
+    \item {\tt DeadBand} --- Optional double column. After the first row, a row is written only if at
+          least one process variable of the file differs from its value in the last row by more than
+          its dead band. This is decided for each input file separately, so the output files can have different
+          numbers of rows. Use {\tt Time} or {\tt Step} to match their rows.
   \end{itemize}
 
   \item \textbf{conditions file:} \par
@@ -135,13 +139,17 @@ Writes values of process variables or devices to a binary SDDS file.
       the first generation number is 0001.
   \item {\tt -dailyFiles} --- Starts a new output file each day. Optional qualifiers
       \verb+rowlimit+, \verb+timelimit+, \verb+timetage+, and \verb+verbose+ control
-      file rollover behavior.
+      file rollover behavior. With several output files, \verb+rowlimit+ applies to the one that has the most
+      rows, and all files are changed together.
   \item {\tt -monthlyFiles} --- Starts a new output file each month with the same optional
       qualifiers as \verb+-dailyFiles+.
   \item {\tt -onePvPerFile=<dirName>} --- Writes each PV to a separate file located in
       \verb+<dirName>/<pvName>+. Only one input file is allowed and no output
       filenames are given.
   \item {\tt -erase} --- Deletes any existing output file before logging.
+      With \verb+-dailyFiles+ or \verb+-monthlyFiles+, the file names have no number. Only a file that exists at the
+      start is replaced: if \verb+rowlimit+ or \verb+timelimit+ starts another file on the same day or in the same
+      month, its name gets a number, for example \verb+<SDDSoutputfile>-YYYY-JJJ-MMDD.0001+.
   \item {\tt -append[=recover][,toPage]} --- Appends data to an existing file.
       The \verb+recover+ qualifier attempts to salvage a corrupted file.
       With \verb+toPage+, data are appended to the last page instead of

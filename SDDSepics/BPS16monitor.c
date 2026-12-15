@@ -322,7 +322,7 @@ int main(int argc, char **argv) {
   long stepsSet, totalTimeSet;
   char answer[ANSWER_LENGTH];
   long TimeUnits;
-  long onCAerror, logWaveforms, problemCount;
+  long onCAerror, logWaveforms, problemCount, valuesRead;
   int32_t sparse;
   short gapInData, referencePresent;
   long maxWaveformLength;
@@ -628,8 +628,11 @@ int main(int argc, char **argv) {
       }
     }
     timeToRead = getTimeInSecs();
-    if (!Read16BitWaveforms(waveformData, maxWaveformLength, assignment, assignments, pendIOtime) ||
-        0 != ReadScalarValues(scalarPV, NULL, NULL, scalarValue, scalarParameters, scalarCHID, pendIOtime)) {
+    valuesRead = Read16BitWaveforms(waveformData, maxWaveformLength, assignment, assignments, pendIOtime) &&
+                 !ReadScalarValues(scalarPV, NULL, NULL, scalarValue, scalarParameters, scalarCHID, pendIOtime);
+    /* also needed to wait after a failed step */
+    timeToRead = getTimeInSecs() - timeToRead;
+    if (!valuesRead) {
       switch (onCAerror) {
       case ONCAERROR_SKIPPAGE:
         if (verbose)
@@ -647,7 +650,6 @@ int main(int argc, char **argv) {
         break;
       }
     }
-    timeToRead = getTimeInSecs() - timeToRead;
     for (i = 0; i < assignments; i++) {
       for (j = 0; j < waveformLength; j++)
         waveformOutput[i][j] = assignment[i].factor * ((float)waveformData[i][j * sparse]) +

@@ -363,6 +363,12 @@ typedef struct
   char stringValue[MAX_STRING_SIZE];
   long elementCount;
   double *waveformValues;
+  /* the latest value received, whether it was logged or not; value, stringValue and waveformValues
+   * are the last ones that were logged */
+  double currentValue;
+  char currentString[MAX_STRING_SIZE];
+  double *currentWaveform;
+  long currentCount;
   /* output column index of this PV in -sddslogger mode */
   long sddsColumn;
 } CHANNEL_INFO;
@@ -438,6 +444,8 @@ unsigned long outputMode = 0;
 */
 int runControlPingWhileSleep(double sleepTime);
 static long finishLogFile(void);
+static long allocateWaveform(CHANNEL_INFO *info, long length);
+static void ReadCurrentValues(double timeout);
 void interrupt_handler(int sig);
 void sigint_interrupt_handler(int sig);
 void rc_interrupt_handler(void);
@@ -857,6 +865,8 @@ int main(int argc, char **argv) {
     }
   }
 #endif
+  if (sddslogger)
+    ReadCurrentValues(connectTimeout);
   if (!SetupEventCallbacks())
     SDDS_Bomb("unable to establish callbacks for PVs");
 
@@ -913,8 +923,16 @@ int main(int argc, char **argv) {
       Hour = (theTimeWS) / 3600.0 + HourAdjust;
       for (i = 0; i < controlNames; i++) {
         chInfo[i].lastRow = -2;
-        LogEventToFile(i, theTimeWS, theTimeWS, Hour, Hour, theTimeWS - chInfo[i].lastChangeTimeWS,
-                       chInfo[i].lastStatus, chInfo[i].lastSeverity, NULL);
+        if (chInfo[i].isArray && chInfo[i].waveformValues) {
+          memcpy(chInfo[i].waveformValues, chInfo[i].currentWaveform, chInfo[i].currentCount * sizeof(double));
+          LogWaveformEventToFile(i, chInfo[i].currentCount, theTimeWS, theTimeWS, Hour, Hour,
+                                 theTimeWS - chInfo[i].lastChangeTimeWS, chInfo[i].lastStatus, chInfo[i].lastSeverity);
+        } else {
+          chInfo[i].value = chInfo[i].currentValue;
+          strcpy(chInfo[i].stringValue, chInfo[i].currentString);
+          LogEventToFile(i, theTimeWS, theTimeWS, Hour, Hour, theTimeWS - chInfo[i].lastChangeTimeWS,
+                         chInfo[i].lastStatus, chInfo[i].lastSeverity, NULL);
+        }
       }
       disableLog = 0;
     }
@@ -1049,6 +1067,7 @@ void EventHandler(struct event_handler_args event) {
     return;
   }
   dbrValue = (struct dbr_time_double *)event.dbr;
+  chInfo[index].currentValue = (double)dbrValue->value;
   statusIndex = (short)dbrValue->status;
   severityIndex = (short)dbrValue->severity;
   tsStamp = &(dbrValue->stamp);
@@ -1168,6 +1187,8 @@ void StringEventHandler(struct event_handler_args event) {
 
   index = *((long *)event.usr);
   dbrValue = (struct dbr_time_string *)event.dbr;
+  strncpy(chInfo[index].currentString, dbrValue->value, MAX_STRING_SIZE - 1);
+  chInfo[index].currentString[MAX_STRING_SIZE - 1] = '\0';
   statusIndex = (short)dbrValue->status;
   severityIndex = (short)dbrValue->severity;
   tsStamp = &(dbrValue->stamp);
@@ -1282,6 +1303,8 @@ void WaveformEventHandler(struct event_handler_args event) {
   theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + EPOCH_OFFSET - timeZoneOffset;
   HourIOC = theTime / 3600.0 + HourAdjust;
   newData = &dbrValue->value;
+  memcpy(chInfo[index].currentWaveform, newData, actualCount * sizeof(double));
+  chInfo[index].currentCount = actualCount;
 
 #ifdef DEBUG
   fprintf(stderr, "WaveformEventHandler : index = %ld, actualCount = %ld (max %ld), status = %hd, severity = %hd\n",
@@ -1417,19 +1440,6 @@ void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, d
      * use the column order of a newly created file. */
     if ((theTime == lastLogTime) && (theTimeWS == lastLogTimeWS)) {
       logfileRow--;
-      for (i = 0; i < controlNames; i++) {
-        if (chInfo[i].isString) {
-          if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn, chInfo[i].stringValue, -1)) {
-            SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-            exit(1);
-          }
-        } else {
-          if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn, chInfo[i].value, -1)) {
-            SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-            exit(1);
-          }
-        }
-      }
     } else {
       lastLogTime = theTime;
       lastLogTimeWS = theTimeWS;
@@ -1441,18 +1451,16 @@ void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, d
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         exit(1);
       }
-      for (i = 0; i < controlNames; i++) {
-        if (chInfo[i].isString) {
-          if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn, chInfo[i].stringValue, -1)) {
-            SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-            exit(1);
-          }
-        } else {
-          if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn, chInfo[i].value, -1)) {
-            SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-            exit(1);
-          }
-        }
+    }
+    /* The row has the value that is logged, and the latest value of every other PV. */
+    for (i = 0; i < controlNames; i++) {
+      if (!(chInfo[i].isString
+              ? SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn,
+                                  i == index ? chInfo[i].stringValue : chInfo[i].currentString, -1)
+              : SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn,
+                                  i == index ? chInfo[i].value : chInfo[i].currentValue, -1))) {
+        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+        exit(1);
       }
     }
   }
@@ -1529,6 +1537,43 @@ void LogWaveformEventToFile(long index, long actualCount, double theTime, double
   chInfo[index].logPending = 0;
 }
 
+/**
+ * @brief Allocates the buffers for the last logged and the latest waveform of a PV.
+ *
+ * Both hold zeros until the PV sends a waveform.
+ *
+ * @param length Number of elements that fit in each buffer.
+ * @return 1 on success, 0 if there is not enough memory.
+ */
+static long allocateWaveform(CHANNEL_INFO *info, long length) {
+  if (!(info->waveformValues = calloc(2 * length, sizeof(double))))
+    return 0;
+  info->currentWaveform = info->waveformValues + length;
+  info->currentCount = MIN(info->elementCount, length);
+  return 1;
+}
+
+/**
+ * @brief Reads the present value of each connected PV for the rows of the -sddslogger format.
+ *
+ * Every row holds the values of all PVs, but the first events of the PVs arrive one after the other.
+ * Without this, a row that is logged before the first event of a PV would have 0 for that PV.
+ *
+ * @param timeout Time in seconds to wait for the values.
+ */
+static void ReadCurrentValues(double timeout) {
+  long i;
+  for (i = 0; i < controlNames; i++) {
+    if (ca_state(chInfo[i].channelID) != cs_conn)
+      continue;
+    if ((chInfo[i].isString ? ca_array_get(DBR_STRING, 1, chInfo[i].channelID, chInfo[i].currentString)
+                            : ca_array_get(DBR_DOUBLE, 1, chInfo[i].channelID, &chInfo[i].currentValue)) != ECA_NORMAL)
+      fprintf(stderr, "Warning: unable to read the present value of %s\n", chInfo[i].controlName);
+  }
+  if (ca_pend_io(timeout) != ECA_NORMAL)
+    fprintf(stderr, "Warning: not all present values were read\n");
+}
+
 long InitiateConnections(char **cName, char **relatedName, char **description, long cNames, double *tolerances, CHANNEL_INFO **chInfo0, double toleranceMinLimit, double connectTimeout, short *expectNumeric, char **expectFieldType, int32_t *expectElements) {
   long i;
   CHANNEL_INFO *chInfo;
@@ -1542,13 +1587,13 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
   for (i = 0; i < cNames; i++) {
     chInfo[i].lastRow = -2;      /* indicates no data logged yet for this channel */
     chInfo[i].lastSeverity = -1; /* invalid severity code--indicates no callbacks yet for this channel */
-    chInfo[i].value = 0.0;
+    chInfo[i].value = chInfo[i].currentValue = 0.0;
     /* Use ExpectNumeric hint from input file if available */
     if (expectNumeric)
       chInfo[i].isString = (expectNumeric[i] == 'n' || expectNumeric[i] == 'N') ? 1 : 0;
     else
       chInfo[i].isString = 0;
-    chInfo[i].stringValue[0] = '\0';
+    chInfo[i].stringValue[0] = chInfo[i].currentString[0] = '\0';
     /* Use ExpectFieldType hint for array detection */
     if (expectFieldType && expectFieldType[i] && strcmp(expectFieldType[i], "scalarArray") == 0) {
       chInfo[i].isArray = 1;
@@ -1557,7 +1602,8 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
       chInfo[i].isArray = 0;
       chInfo[i].elementCount = 1;
     }
-    chInfo[i].waveformValues = NULL;
+    chInfo[i].waveformValues = chInfo[i].currentWaveform = NULL;
+    chInfo[i].currentCount = 0;
     chInfo[i].controlName = cName[i];
     if (description)
       chInfo[i].description = description[i];
@@ -1629,9 +1675,9 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
       fprintf(stderr, "PV %s: isArray=%d, isString=%d, elementCount=%ld (NELM=%ld) via CA\n",
               cName[i], chInfo[i].isArray, chInfo[i].isString, chInfo[i].elementCount, nelm);
 #endif
-      /* Allocate waveform buffer using NELM for safety */
+      /* Allocate waveform buffers using NELM for safety */
       if (chInfo[i].isArray && nelm > 1) {
-        if (!(chInfo[i].waveformValues = (double *)calloc(nelm, sizeof(double)))) {
+        if (!allocateWaveform(&chInfo[i], nelm)) {
           fprintf(stderr, "error: memory allocation failed for waveform buffer of PV %s (%ld elements)\n",
                   cName[i], nelm);
           return (0);
@@ -1644,7 +1690,7 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
 #endif
       /* Allocate waveform buffer for unconnected array PVs using ExpectElements */
       if (chInfo[i].isArray && chInfo[i].elementCount > 1) {
-        if (!(chInfo[i].waveformValues = (double *)calloc(chInfo[i].elementCount, sizeof(double)))) {
+        if (!allocateWaveform(&chInfo[i], chInfo[i].elementCount)) {
           fprintf(stderr, "error: memory allocation failed for waveform buffer of PV %s (%ld elements)\n",
                   cName[i], chInfo[i].elementCount);
           return (0);

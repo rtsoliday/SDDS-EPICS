@@ -1742,9 +1742,15 @@ void setVerbosity(long verbosityInput) {
   verbosity = verbosityInput;
 }
 
+/**
+ * @brief Reads one waveform of 16-bit integers from each PV.
+ *
+ * @return 1 if all waveforms were read, 0 otherwise. Then waveform still has older data of at least
+ * one PV, so it must not be used.
+ */
 long Read16BitWaveforms(unsigned short **waveform, long waveformLength,
                         CHANNEL_ASSIGNMENT *assignment, long PVs, double pendIOtime) {
-  long i;
+  long i, disconnected = 0;
   static long *maxValue = NULL;
 
   if (!maxValue)
@@ -1770,11 +1776,17 @@ long Read16BitWaveforms(unsigned short **waveform, long waveformLength,
     return (0);
   }
   for (i = 0; i < PVs; i++) {
-    if (ca_state(assignment[i].PVchid) == cs_conn) {
-      if (ca_array_get(DBR_SHORT, waveformLength, assignment[i].PVchid, (short *)waveform[i]) != ECA_NORMAL) {
-        fprintf(stderr, "error: problem reading %s\n", assignment[i].PVname);
-        return (0);
-      }
+    if (ca_state(assignment[i].PVchid) != cs_conn) {
+      fprintf(stderr, "error: %s not connected\n", assignment[i].PVname);
+      disconnected++;
+    }
+  }
+  if (disconnected)
+    return (0);
+  for (i = 0; i < PVs; i++) {
+    if (ca_array_get(DBR_SHORT, waveformLength, assignment[i].PVchid, (short *)waveform[i]) != ECA_NORMAL) {
+      fprintf(stderr, "error: problem reading %s\n", assignment[i].PVname);
+      return (0);
     }
   }
   if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
