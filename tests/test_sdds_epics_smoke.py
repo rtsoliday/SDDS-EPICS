@@ -45,6 +45,7 @@ SPECIALIZED_SDDS_EPICS_PROGRAMS = [
   "sddspvacontrollaw",
   "sddspcas",
   "sumSignalLifetime",
+  "sddsApplyDispersionOffset",
 ]
 
 

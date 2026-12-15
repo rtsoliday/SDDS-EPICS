@@ -17,6 +17,10 @@ Advanced Photon Source.
   When too few BPMs qualify, the program skips the log row and PV write.
   Check the timestamp of the last value. With `-localTimeStamps`, every
   valid poll counts as a new sample.
+- [`sddsApplyDispersionOffset`](doc/sddsApplyDispersionOffset.tex) is a new
+  program that writes the orbit from insertion device energy loss to the
+  `<bpm>:x:Offset4C` PVs. It stops without writing if an energy reading is
+  missing, NaN or infinite, and stops if the run control record is lost.
 - [`sddsexperiment`](doc/sddsexperiment.tex) now leaves variable PVs alone
   on dry-run interruption and suppresses configured commands in dry runs.
   Knob settings are saved under the requested `column_name`. The separate

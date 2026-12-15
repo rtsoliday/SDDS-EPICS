@@ -27,6 +27,7 @@ SDDS_EPICS_PROGRAMS = {
   "degauss",
   "makesrbump",
   "sdds2dfeedforward",
+  "sddsApplyDispersionOffset",
   "sddsSoftIOC",
   "sddsalarmlog",
   "sddscainfo",

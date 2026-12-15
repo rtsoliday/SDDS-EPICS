@@ -1,0 +1,88 @@
+\begin{sddsprog}{sddsApplyDispersionOffset}
+\item \textbf{description:}
+  Corrects beam position monitors (BPMs) for the orbit that results from
+  energy loss in the insertion devices (IDs). The program reads the energy
+  loss of each ID, multiplies it by the measured or calculated dispersion
+  response, and writes the resulting horizontal orbit to the offset PV
+  \verb|<bpm>:x:Offset4C| of each BPM.
+
+  The offset of BPM $i$ in $\mu$m is
+  \[ O_i = \frac{1}{E} \sum_j M_{ij} L_j , \]
+  where $M_{ij}$ is the response in m to the relative energy loss of ID $j$,
+  $L_j$ is the energy loss in keV, and $E$ is the beam energy in GeV. No sign
+  change or other factor is applied. For example, a response of 1 m and a
+  loss of 6 keV at 6 GeV give an offset of 1 $\mu$m.
+
+  Each step writes new values that replace the previous offsets. The last
+  offsets stay in place when the program ends.
+\item \textbf{examples:}
+  Print the offsets without writing them, then update them every second
+  until the program is stopped with Ctrl-C.
+\begin{verbatim}
+sddsApplyDispersionOffset response.sdds -IDsectorFile=sectors.sdds -dryRun
+sddsApplyDispersionOffset response.sdds -IDsectorFile=sectors.sdds \
+  -interval=1 -infiniteLoop
+\end{verbatim}
+\item \textbf{synopsis:}
+\begin{verbatim}
+usage: sddsApplyDispersionOffset <responseFile>
+  [-IDsectorFile=<filename>] [-beamEnergy=<GeV>]
+  [-steps=<integer>] [-infiniteLoop] [-interval=<seconds>]
+  [-pendIOtime=<seconds>] [-dryRun] [-verbose]
+  [-runControl=pv=<string>,description=<string>[,pingTimeout=<seconds>]
+    [,pingTimeInterval=<seconds>]]
+\end{verbatim}
+\item \textbf{switches:}
+  \begin{itemize}
+  \item \verb|-IDsectorFile| names the file that lists the IDs to use. The
+    default is \verb|/home/helios/oagData/sr/IDs/sectors.sdds|.
+  \item \verb|-beamEnergy| sets the beam energy in GeV (default 6). It must be
+    greater than zero.
+  \item \verb|-steps| sets the number of updates (default 1).
+    \verb|-infiniteLoop| continues until the program receives Ctrl-C or
+    SIGTERM, and takes precedence over \verb|-steps|.
+  \item \verb|-interval| sets the time between updates (default 0.5 s). The
+    program also waits this long after the last update.
+  \item \verb|-pendIOtime| sets the time to wait for connections and for the
+    energy readings (default 30 s).
+  \item \verb|-dryRun| prints the offsets once and writes nothing.
+    \verb|-steps| and \verb|-infiniteLoop| are then ignored. The offset PVs
+    must still be connected.
+  \item \verb|-verbose| prints the time of each step.
+  \item \verb|-runControl| registers the program with the run control record
+    \verb|pv|. The \verb|description| is required. \verb|pingTimeout|
+    (default 10 s) is raised to 10 s more than \verb|-pendIOtime| if it is
+    shorter than \verb|-pendIOtime|. \verb|pingTimeInterval| is the longest
+    time between pings while waiting (default 2 s). Updates stop while the
+    record suspends the program.
+  \end{itemize}
+\item \textbf{files:}
+  Only the first page of each file is used.
+  \begin{itemize}
+  \item \textbf{response file:} the string column \verb|ElementName| gives the
+    BPM names, such as \verb|S01A:P3|. The numeric columns \verb|S<nn>ID:USID|
+    and \verb|S<nn>ID:DSID| give the response of each BPM to the upstream and
+    downstream ID of sector \verb|<nn>|, in m per relative energy. The sector
+    number has two digits. A column is required for every ID that is used.
+    Other columns are ignored.
+  \item \textbf{ID sector file:} the numeric columns \verb|Sector|,
+    \verb|Upstream| and \verb|Downstream|. An ID is used if its
+    \verb|Upstream| or \verb|Downstream| value is not zero. If no ID is used,
+    all offsets are set to zero.
+  \end{itemize}
+\item \textbf{process variables:}
+  The energy loss in keV is read from \verb|S<nn>ID:USID:EnergyM| and
+  \verb|S<nn>ID:DSID:EnergyM|. The program exits with status 1 in these cases:
+  \begin{itemize}
+  \item An energy or offset PV does not connect. Nothing is written.
+  \item An energy reading does not arrive within \verb|-pendIOtime|, or a
+    reading or a computed offset is NaN or infinite. Nothing is written for
+    that step, because every ID contributes to the offsets of all BPMs.
+  \item An IOC refuses a write or disconnects. Other offsets of that step may
+    have been written.
+  \item The run control record aborts the program, times out or can no longer
+    be reached.
+  \end{itemize}
+\item \textbf{see also:} \progref{sddscontrollaw}
+\item \textbf{author:} Michael Borland, Hairong Shang, Louis Emery, ANL/APS.
+\end{sddsprog}

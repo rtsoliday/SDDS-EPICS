@@ -155,6 +155,8 @@ int runControlPingWhileSleep(double sleepTime, LOOP_PARAM *loopParam);
 #endif
 
 volatile int sigint = 0;
+/* set if Channel Access reports a problem later than the call that caused it, such as a refused write */
+volatile int caException = 0;
 
 #define FPINFO stdout
 
@@ -164,12 +166,18 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
 
 void free_response_memory(RESPONSE_MATRIX *resp_matrix);
 
+void offsetExceptionHandler(struct exception_handler_args args);
+
+long computeOffsets(RESPONSE_MATRIX *resp_matrix, double beamEnergy);
+
+long confirmWrites(RESPONSE_MATRIX *resp_matrix, double pendIOTime);
+
 int main(int argc, char **argv) {
 #ifdef USE_RUNCONTROL
   unsigned long dummyFlags;
 #endif
   SCANNED_ARG *scArg;
-  long i_arg, i, j;
+  long i_arg, i;
   LOOP_PARAM loopParam;
   long infinite = 0;
   char *IDsectorFile = NULL;
@@ -230,6 +238,8 @@ int main(int argc, char **argv) {
           bomb("invalid -beamEnergy syntax\n", NULL);
         if (!get_double(&beamEnergy, scArg[i_arg].list[1]))
           SDDS_Bomb("Invalid value provided for beamEnergy!");
+        if (!isfinite(beamEnergy) || beamEnergy <= 0)
+          SDDS_Bomb("The value of beamEnergy must be greater than zero!");
         break;
       case CLO_RUNCONTROL:
 #ifdef USE_RUNCONTROL
@@ -296,6 +306,14 @@ int main(int argc, char **argv) {
     exit(1);
   }
 #endif
+  /* The run control library uses its own context, and returns to this one after every call.
+     That is possible only for a context with preemptive callbacks. */
+  if (ca_context_create(ca_enable_preemptive_callback) != ECA_NORMAL) {
+    fprintf(stderr, "Unable to initiate channel access context\n");
+    exit(1);
+  }
+  ca_add_exception_event(offsetExceptionHandler, NULL);
+
 #ifdef USE_RUNCONTROL
   if (rcParam.PV) {
     if (loopParam.pendIOTime * 1000 > rcParam.pingTimeout) {
@@ -321,6 +339,12 @@ int main(int argc, char **argv) {
       }
       exit(1);
     }
+  }
+#endif
+  /* releases the run control record, so it must not be called before the record is ours */
+  atexit(rc_interrupt_handler);
+#ifdef USE_RUNCONTROL
+  if (rcParam.PV) {
     runControlPingWhileSleep(0.0, &loopParam);
     lastRCPingTime = getTimeInSecs();
     strcpy(rcParam.message, "Running");
@@ -331,9 +355,7 @@ int main(int argc, char **argv) {
     }
   }
 #endif
-  atexit(rc_interrupt_handler);
 
-  ca_task_initialize();
   if (loopParam.verbose) {
     fprintf(FPINFO, "Reading response file %s and setup CA connections.\n", loopParam.inputfile);
     fflush(FPINFO);
@@ -376,12 +398,11 @@ int main(int argc, char **argv) {
 #endif
       if (ca_get(DBR_DOUBLE, resp_matrix.energyID[i], &resp_matrix.energyLoss[i]) != ECA_NORMAL) {
         fprintf(stderr, "Error reading ID %s energy loss\n", resp_matrix.IDname[i]);
-        ca_task_exit();
         exit(1);
       }
     }
     if (ca_pend_io(loopParam.pendIOTime) != ECA_NORMAL) {
-      fprintf(stderr, "Error: problem doing put for some channels\n");
+      fprintf(stderr, "Error: problem reading the energy loss of some IDs\n");
       exit(1);
     }
 #ifdef USE_RUNCONTROL
@@ -392,15 +413,12 @@ int main(int argc, char **argv) {
       }
     }
 #endif
-    /* Compute matrix */
-    /* The relative energy loss of each ID is (EnergyM in keV / beam energy in GeV) / 1e6.
-       Multiplied by the response (m per relative energy) this gives the orbit in m,
-       so leaving out the 1e6 gives the orbit in microns, the units of Offset4C */
-    for (i = 0; i < resp_matrix.resp_rows; i++) {
-      resp_matrix.delta_setpoint[i] = 0;
-      for (j = 0; j < resp_matrix.IDs; j++)
-        resp_matrix.delta_setpoint[i] += resp_matrix.resp_data[i][j] * resp_matrix.energyLoss[j] / beamEnergy;
-      if (loopParam.dryRun)
+    if (!computeOffsets(&resp_matrix, beamEnergy)) {
+      fprintf(stderr, "Error: no offsets were written for step %ld\n", loopParam.step);
+      exit(1);
+    }
+    if (loopParam.dryRun) {
+      for (i = 0; i < resp_matrix.resp_rows; i++)
         fprintf(stdout, "%s:x:Offset4C = %g\n", resp_matrix.bpmName[i], resp_matrix.delta_setpoint[i]);
     }
     if (!loopParam.dryRun) {
@@ -430,10 +448,10 @@ int main(int argc, char **argv) {
         }
       }
 #endif
-    }
-    if (loopParam.verbose) {
-      fprintf(stdout, "At %lf seconds, writing Offset4C pvs done.\n", getTimeInSecs() - startTime0);
-      fflush(stdout);
+      if (loopParam.verbose) {
+        fprintf(stdout, "At %lf seconds, writing Offset4C pvs done.\n", getTimeInSecs() - startTime0);
+        fflush(stdout);
+      }
     }
 
     targetTime += loopParam.interval;
@@ -457,8 +475,16 @@ int main(int argc, char **argv) {
     oag_ca_pend_event(timeLeft, &sigint);
 #endif
     /* oag_ca_pend_event returns at once after a SIGINT/SIGTERM, so stop here instead of looping without delay */
-    if (sigint)
+    if (sigint || caException)
       break;
+  }
+  if (!loopParam.dryRun && !sigint && !caException && !confirmWrites(&resp_matrix, loopParam.pendIOTime)) {
+    fprintf(stderr, "Error: no confirmation that the last offsets were written\n");
+    exit(1);
+  }
+  if (caException) {
+    fprintf(stderr, "Error: stopped because some offsets may not have been written\n");
+    exit(1);
   }
 #ifdef USE_RUNCONTROL
   /* exit runcontrol */
@@ -556,16 +582,18 @@ int runControlPingWhileSleep(double sleepTime, LOOP_PARAM *loopParam) {
     case RUNCONTROL_TIMEOUT:
       if (loopParam->verbose)
         fprintf(stderr, "Run control %s timed out.\n", rcParam.PV);
-      sprintf(rcParam.message, "%s timed out", rcParam.PV);
+      snprintf(rcParam.message, sizeof(rcParam.message), "%s timed out", rcParam.PV);
       runControlLogMessage(rcParam.handle, rcParam.message, MAJOR_ALARM, &(rcParam.rcInfo));
       exit(1);
       break;
     case RUNCONTROL_OK:
       break;
     case RUNCONTROL_ERROR:
-      if (loopParam->verbose)
-        fprintf(stderr, "Communications error with runcontrol record.\n");
-      return (RUNCONTROL_ERROR);
+      /* The ping returns at once, so without the record there would be no pause between steps,
+         and nobody could stop the program through the record. */
+      fprintf(stderr, "Error: communications error with run control record %s.\n", rcParam.PV);
+      exit(1);
+      break;
     default:
       if (loopParam->verbose)
         fprintf(stderr, "Unknown run control error code.\n");
@@ -639,7 +667,6 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
       SDDS_CopyString(&resp_matrix->IDname[IDs], pvName);
       if (ca_search(pvName, &resp_matrix->energyID[IDs]) != ECA_NORMAL) {
         fprintf(stderr, "Error: problem doing search for %s\n", pvName);
-        ca_task_exit();
         exit(1);
       }
       value[IDs] = NULL;
@@ -653,7 +680,6 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
       SDDS_CopyString(&resp_matrix->IDname[IDs], pvName);
       if (ca_search(pvName, &resp_matrix->energyID[IDs]) != ECA_NORMAL) {
         fprintf(stderr, "Error: problem doing search for %s\n", pvName);
-        ca_task_exit();
         exit(1);
       }
       value[IDs] = NULL;
@@ -684,7 +710,6 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
     sprintf(pvName, "%s:x:Offset4C", resp_matrix->bpmName[i]);
     if (ca_search(pvName, &resp_matrix->offsetID[i]) != ECA_NORMAL) {
       fprintf(stderr, "Error: problem doing search for %s\n", pvName);
-      ca_task_exit();
       exit(1);
     }
   }
@@ -700,6 +725,68 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
     }
     exit(1);
   }
+}
+
+/**
+ * @brief Reports a Channel Access exception and tells the main loop to stop.
+ *
+ * This runs in a Channel Access thread, which must not exit the program because the
+ * run control record has to be released first.
+ */
+void offsetExceptionHandler(struct exception_handler_args args) {
+  fprintf(stderr, "Error: %s (%s)\n", ca_message(args.stat), args.chid ? ca_name(args.chid) : (args.ctx ? args.ctx : "no PV"));
+  caException = 1;
+}
+
+/**
+ * @brief Computes the offset of every BPM from the energy loss of the IDs.
+ *
+ * The relative energy loss of each ID is (EnergyM in keV / beam energy in GeV) / 1e6.
+ * Multiplied by the response (m per relative energy) this gives the orbit in m, so
+ * leaving out the 1e6 gives the orbit in microns, the units of Offset4C.
+ *
+ * @return 1 on success, 0 if an energy or offset is NaN or infinite.  Nothing may then be
+ * written, not even for other BPMs, because each ID contributes to every offset.
+ */
+long computeOffsets(RESPONSE_MATRIX *resp_matrix, double beamEnergy) {
+  long i, j, valid = 1;
+
+  for (j = 0; j < resp_matrix->IDs; j++) {
+    if (!isfinite(resp_matrix->energyLoss[j])) {
+      fprintf(stderr, "Error: the value of %s is %g\n", resp_matrix->IDname[j], resp_matrix->energyLoss[j]);
+      valid = 0;
+    }
+  }
+  for (i = 0; i < resp_matrix->resp_rows && valid; i++) {
+    resp_matrix->delta_setpoint[i] = 0;
+    for (j = 0; j < resp_matrix->IDs; j++)
+      resp_matrix->delta_setpoint[i] += resp_matrix->resp_data[i][j] * resp_matrix->energyLoss[j] / beamEnergy;
+    if (!isfinite(resp_matrix->delta_setpoint[i])) {
+      fprintf(stderr, "Error: the offset computed for %s is %g; check the response file\n",
+              resp_matrix->bpmName[i], resp_matrix->delta_setpoint[i]);
+      valid = 0;
+    }
+  }
+  return valid;
+}
+
+/**
+ * @brief Waits until the IOCs have handled the writes, so that refused ones are known.
+ *
+ * Channel Access does not confirm a write.  It handles the requests for a PV in order, so
+ * the reply to a read that follows the write comes after the exception for a refused write.
+ *
+ * @return 1 if every PV replied, 0 otherwise.
+ */
+long confirmWrites(RESPONSE_MATRIX *resp_matrix, double pendIOTime) {
+  long i, status;
+
+  for (i = 0; i < resp_matrix->resp_rows; i++) {
+    status = ca_get(DBR_DOUBLE, resp_matrix->offsetID[i], &resp_matrix->delta_setpoint[i]);
+    if (status != ECA_NORMAL && status != ECA_NORDACCESS)
+      return 0;
+  }
+  return ca_pend_io(pendIOTime) == ECA_NORMAL;
 }
 
 void free_response_memory(RESPONSE_MATRIX *resp_matrix) {
