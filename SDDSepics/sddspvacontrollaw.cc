@@ -671,7 +671,8 @@ CASecurityTest checks the channel access write permission of the control PVs.\n\
                waveforms. <type>=readback, offset, actuator or ffSetpoint or test.\n\
                The waveform file contains \"WaveformPV\" parameter, \n\
                \"DeviceName\" and \"Index\" columns, which is the index of DeviceName in \n\
-               the vector. Note that for actuators, if the reading and writing name are\n\
+               the vector. Give one row for each element. Elements of an actuator waveform\n\
+               without a matching actuator keep their values. Note that for actuators, if the reading and writing name are\n\
                different, two parameters \"ReadWaveformPV\" and \"WriteWaveformPV\" \n\
                should be given. For testing waveforms, there are two additional required columns: \n\
                MaximumValue and MinimumValue, and one optional short column - Ignore: \n\
@@ -2435,7 +2436,7 @@ void setupInputFile(CORRECTION *correction) {
     for (i = 0; i < columns; i++) {
       if (SDDS_NUMERIC_TYPE(columnType = SDDS_GetColumnType(&coefPage, i))) {
         if (sscanf(coefName[i], "b%ld", &subscript)) {
-          if (aorder < subscript)
+          if (border < subscript)
             border = subscript;
         }
       }
@@ -7490,7 +7491,7 @@ void cleanupTestWaveforms(WAVEFORM_TESTS *waveform_tests) {
 }
 
 long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, double pendIOTime) {
-  long i, n, length, j, k;
+  long i, n, length, j, k, keep = 0;
   char **PVs;
   CHANNEL_INFO *channelInfo;
   PVA_OVERALL *pva;
@@ -7501,14 +7502,39 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   n = controlWaveforms->waveforms;
   PVs = controlWaveforms->writeWaveformPV;
   channelInfo = controlWaveforms->writeChannelInfo;
-  pva = &controlWaveforms->pvaWriteChannel;
+  /* pvaWriteChannel is only connected if the PVs for reading and writing differ */
+  pva = PVs == controlWaveforms->waveformPV ? &controlWaveforms->pvaChannel : &controlWaveforms->pvaWriteChannel;
 
+  /* A waveform can only be written as a whole. Elements without a matching actuator must
+     keep their values, so get the present values of the PV that is written. */
+  for (i = 0; i < n; i++)
+    for (j = 0; j < controlWaveforms->waveformLength[i] && !keep; j++)
+      keep = controlWaveforms->readbackIndex[i][j] < 0;
+  if (keep) {
+    freePVAGetReadings(pva);
+    if (GetPVAValues(pva) == 1) {
+      fprintf(stderr, "Error reading PVs\n");
+      FreeEverything();
+      exit(1);
+    }
+  }
   for (i = 0; i < n; i++) {
     length = controlWaveforms->waveformLength[i];
+    if (pva->isConnected[i] &&
+        (pva->pvaData[i].numGetReadings < 1 ||
+         pva->pvaData[i].getData == NULL ||
+         pva->pvaData[i].getData[0].values == NULL ||
+         pva->pvaData[i].numGetElements != length)) {
+      fprintf(stderr, "Error: %s waveform length different from expected\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
     for (j = 0; j < length; j++) {
       k = controlWaveforms->readbackIndex[i][j];
-      controlWaveforms->waveformData[i][j] = 0;
-      if (k >= 0) {
+      if (k < 0) {
+        if (pva->isConnected[i])
+          controlWaveforms->waveformData[i][j] = pva->pvaData[i].getData[0].values[j];
+      } else {
         if (!isfinite(control->value[0][k])) {
           fprintf(stderr, "error: NaN or Inf found after matrix-readback multiplication (if none was found in the readbacks, which would be printed before this error message, check the matrix). Execution aborted.\n");
           FreeEverything();
@@ -8071,11 +8097,7 @@ void FreeEverything(void) {
 #  include <thread>
 #  include <chrono>
 int nanosleep(const struct timespec *req, struct timespec *rem) {
-  long double ldSeconds;
-  long mSeconds;
-  ldSeconds = req->tv_sec + req->tv_nsec;
-  mSeconds = ldSeconds / 1000000;
-  std::this_thread::sleep_for(std::chrono::microseconds(mSeconds));
+  std::this_thread::sleep_for(std::chrono::seconds(req->tv_sec) + std::chrono::nanoseconds(req->tv_nsec));
   return (0);
 }
 #endif

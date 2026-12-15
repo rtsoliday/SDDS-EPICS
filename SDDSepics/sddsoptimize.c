@@ -220,6 +220,8 @@
 #include "match_string.h"
 #include <string.h>
 #include <ctype.h>
+#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <time.h>
 #include <cadef.h>
@@ -321,7 +323,8 @@ static char *USAGE2 = "       [-runControlDescription={string=<string>|parameter
             iterations of bracket minimization search, noise gives the experimental noise (default 0.001)\n\
             step is the normalized step size when the values of the variables are normalized to between 0 and 1,\n\
             default step is 0.01, dmatFile provides the filename for initial Dmatrix which is used in computing \n\
-            the initial conjugate direction.\n";
+            the initial conjugate direction. Variables with Disable=1 or equal limits are not moved, and \n\
+            no variable is set to a value outside of its limits.\n";
 static char *USAGE3 = "-1dscan     Give parameters of one dimensional scan optimization. Cycles gives the max. \n\
             number of cycles (i.e. loops) of 1dscan and with an maximum number of \n\
             evaluations. Divisions is the max. number of division applied in 1dscan. \n\
@@ -491,6 +494,11 @@ long SetKnobValue(KNOB *knob, double pValue);
 
 long ReadPVValues(CONTROL_NAME *control);
 long WritePVValues(CONTROL_NAME *control, double *pValue);
+static long refuseSetpoints(CONTROL_NAME *control, double *pValue);
+static long scanWithinLimits(double *result, double *paramValue, double *paramDelta, double target,
+                             long divisions, long repeats, unsigned long flags);
+static long rcdsWithinLimits(double *result, double *paramValue, double *paramDelta, double **dmat0, double target,
+                             long passes, double noise, double step, unsigned long flags);
 
 /*global variables */
 CONTROL_NAME *control;
@@ -1149,13 +1157,9 @@ int main(int argc, char **argv) {
                           control->Disable, control->Variables, target, readback->Tolerance, localfunc,
                           report, param->nEvalMax, nPassMax, nDivisionMax, 3.0, 1.0, simplexFlags);
     if (scan)
-      nEval += OneDScanOptimize(&result, paramValue, paramDelta, control->LowerLimit, control->UpperLimit,
-                                control->Disable, control->Variables, target, readback->Tolerance, localfunc,
-                                report, param->nEvalMax, nDivisionMax, nRepeatMax, simplexFlags);
+      nEval += scanWithinLimits(&result, paramValue, paramDelta, target, nDivisionMax, nRepeatMax, simplexFlags);
     if (rcds)
-      nEval += rcdsMin(&result, paramValue, paramValue, paramDelta, control->LowerLimit, control->UpperLimit, dmat0, control->Variables,
-                       target, readback->Tolerance, localfunc,
-                       report, param->nEvalMax, nPassMax, rcdsNoise, rcdsStep, rcdsFlags);
+      nEval += rcdsWithinLimits(&result, paramValue, paramDelta, dmat0, target, nPassMax, rcdsNoise, rcdsStep, rcdsFlags);
     if (nEval < 0) {
       fprintf(stderr, "Error occurred during simplex or not converged\n");
       exit(1);
@@ -1916,6 +1920,11 @@ double localfunc(double *pValue, long *invalid) {
     *invalid = 1;
     exit(1);
   }
+  if (refuseSetpoints(control, pValue)) {
+    /* nothing is set or measured */
+    *invalid = 1;
+    return DBL_MAX;
+  }
   if (param->varScript && !param->dryRun) {
     char valueStr[1024];
     if (param->verbose)
@@ -2308,6 +2317,235 @@ void report(double y, double *x, long pass, long nEval, long n_dimen) {
   fflush(stdout);
 }
 
+/**
+ * @brief Check values before they are sent to PVs, knobs or the varScript.
+ *
+ * Values that are not numbers are refused, and so are values outside of the limits of a
+ * variable that is not disabled. The comparison leaves room for rounding errors.
+ *
+ * @return Number of values that must not be set.
+ */
+static long refuseSetpoints(CONTROL_NAME *control, double *pValue) {
+  long i, refused = 0;
+
+  for (i = 0; i < control->Variables; i++) {
+    if (!isfinite(pValue[i])) {
+      fprintf(stderr, "error: %s is not set to %g, which is not a number\n", control->ControlName[i], pValue[i]);
+      refused++;
+    } else if (!(control->Disable && control->Disable[i]) &&
+               (pValue[i] < control->LowerLimit[i] - 1e-12 * fabs(control->LowerLimit[i]) ||
+                pValue[i] > control->UpperLimit[i] + 1e-12 * fabs(control->UpperLimit[i]))) {
+      fprintf(stderr, "error: %s is not set to %.15g, which is outside of its limits (%.15g, %.15g)\n",
+              control->ControlName[i], pValue[i], control->LowerLimit[i], control->UpperLimit[i]);
+      refused++;
+    }
+  }
+  return refused;
+}
+
+/* OneDScanOptimize() and rcdsMin() ask for values outside of the limits, and rcdsMin() has no way
+ * to disable a variable. They are given the active variables only: those that are not disabled and
+ * have room between their limits. The functions below keep the active variables within the limits,
+ * and add the fixed values of the others. */
+static long activeVariables = 0, *activeIndex = NULL;
+static double *fullValue = NULL; /* values of all variables, as last set */
+static double rcdsFunctionNoise = 0, rcdsFunctionResult = 0;
+
+/**
+ * @brief List the active variables and remember the values of the others.
+ *
+ * Exits if the start is not allowed or if no variable can move.
+ */
+static void findActiveVariables(double *paramValue, const char *method) {
+  long i;
+
+  if (refuseSetpoints(control, paramValue)) {
+    fprintf(stderr, "error: %s can't start from these values\n", method);
+    exit(1);
+  }
+  if (!activeIndex) {
+    activeIndex = tmalloc(sizeof(*activeIndex) * control->Variables);
+    fullValue = tmalloc(sizeof(*fullValue) * control->Variables);
+  }
+  activeVariables = 0;
+  for (i = 0; i < control->Variables; i++) {
+    fullValue[i] = paramValue[i];
+    if ((control->Disable && control->Disable[i]) || control->LowerLimit[i] == control->UpperLimit[i])
+      continue;
+    if (!isfinite(control->UpperLimit[i] - control->LowerLimit[i])) {
+      fprintf(stderr, "error: %s needs numbers for LowerLimit and UpperLimit of %s\n", method, control->ControlName[i]);
+      exit(1);
+    }
+    activeIndex[activeVariables++] = i;
+  }
+  if (!activeVariables) {
+    fprintf(stderr, "error: %s has no variable to change: all are disabled or have equal limits\n", method);
+    exit(1);
+  }
+}
+
+static void reportActive(double y, double *x, long pass, long nEval, long n_dimen) {
+  long i;
+
+  for (i = 0; i < n_dimen; i++)
+    fullValue[activeIndex[i]] = x[i];
+  report(y, fullValue, pass, nEval, control->Variables);
+}
+
+/**
+ * @brief Function for OneDScanOptimize().
+ *
+ * A step that leaves the limits is not made. It gets a result that is worse than any
+ * measurement, so that the scan steps back and then turns round or takes smaller steps.
+ */
+static double scanFunction(double *x, long *invalid) {
+  long i, k;
+
+  *invalid = 0;
+  for (i = 0; i < activeVariables; i++) {
+    k = activeIndex[i];
+    if (!(x[i] >= control->LowerLimit[k] && x[i] <= control->UpperLimit[k]))
+      return DBL_MAX;
+  }
+  for (i = 0; i < activeVariables; i++)
+    fullValue[activeIndex[i]] = x[i];
+  return localfunc(fullValue, invalid);
+}
+
+static long scanWithinLimits(double *result, double *paramValue, double *paramDelta, double target,
+                             long divisions, long repeats, unsigned long flags) {
+  long i, k, nEval;
+  double *x, *dx, range;
+
+  findActiveVariables(paramValue, "1dscan");
+  x = tmalloc(sizeof(*x) * activeVariables);
+  dx = tmalloc(sizeof(*dx) * activeVariables);
+  for (i = 0; i < activeVariables; i++) {
+    k = activeIndex[i];
+    x[i] = paramValue[k];
+    dx[i] = paramDelta[k];
+    range = control->UpperLimit[k] - control->LowerLimit[k];
+    if (dx[i] == 0 || fabs(dx[i]) > range / 4)
+      dx[i] = range / 4;
+    /* the first step leads away from a limit */
+    if (x[i] <= control->LowerLimit[k])
+      dx[i] = fabs(dx[i]);
+    if (x[i] >= control->UpperLimit[k])
+      dx[i] = -fabs(dx[i]);
+  }
+  nEval = OneDScanOptimize(result, x, dx, NULL, NULL, NULL, activeVariables, target, readback->Tolerance, scanFunction,
+                           reportActive, param->nEvalMax, divisions, repeats, flags);
+  for (i = 0; i < activeVariables; i++) {
+    paramValue[activeIndex[i]] = x[i];
+    paramDelta[activeIndex[i]] = dx[i];
+  }
+  free(x);
+  free(dx);
+  return nEval;
+}
+
+/* returns 1 if the value had to be moved to a limit */
+static long limitActiveValue(long i, double *value) {
+  long k = activeIndex[i];
+
+  if (*value < control->LowerLimit[k])
+    *value = control->LowerLimit[k];
+  else if (*value > control->UpperLimit[k])
+    *value = control->UpperLimit[k];
+  else
+    return 0;
+  return 1;
+}
+
+/**
+ * @brief Function for rcdsMin().
+ *
+ * A point outside of the limits is replaced by the nearest allowed values. rcdsMin() can't go on
+ * from a point that is reported as invalid. If these values are the present ones already, nothing
+ * is set or measured, and the result is worse by 3 times the noise: this ends the search in
+ * this direction.
+ */
+static double rcdsFunction(double *x, long *invalid) {
+  long i, outside = 0, moved = 0;
+  double value;
+
+  *invalid = 0;
+  for (i = 0; i < activeVariables; i++) {
+    if (!isfinite(x[i])) {
+      *invalid = 1;
+      return DBL_MAX;
+    }
+  }
+  for (i = 0; i < activeVariables; i++) {
+    value = x[i];
+    outside |= limitActiveValue(i, &value);
+    if (value != fullValue[activeIndex[i]]) {
+      fullValue[activeIndex[i]] = value;
+      moved = 1;
+    }
+  }
+  if (outside && !moved)
+    return rcdsFunctionResult + rcdsFunctionNoise * 3;
+  return rcdsFunctionResult = localfunc(fullValue, invalid);
+}
+
+static long rcdsWithinLimits(double *result, double *paramValue, double *paramDelta, double **dmat0, double target,
+                             long passes, double noise, double step, unsigned long flags) {
+  long i, j, k, nEval;
+  double *x, *dx, *lower, *upper, **dmat = NULL, length;
+
+  findActiveVariables(paramValue, "rcds");
+  rcdsFunctionNoise = noise;
+  x = tmalloc(sizeof(*x) * activeVariables);
+  dx = tmalloc(sizeof(*dx) * activeVariables);
+  lower = tmalloc(sizeof(*lower) * activeVariables);
+  upper = tmalloc(sizeof(*upper) * activeVariables);
+  for (i = 0; i < activeVariables; i++) {
+    k = activeIndex[i];
+    x[i] = paramValue[k];
+    dx[i] = paramDelta[k];
+    /* rcdsMin() works with (value - lower) / (upper - lower) and stops where this is above 1 or
+     * below -1. Starting from the middle, the limits are at -0.5 and 0.5, and both are left to
+     * rcdsFunction(). */
+    lower[i] = control->LowerLimit[k] / 2 + control->UpperLimit[k] / 2;
+    upper[i] = lower[i] + (control->UpperLimit[k] - control->LowerLimit[k]);
+  }
+  if (dmat0) {
+    /* leave out the variables that do not move */
+    dmat = tmalloc(sizeof(*dmat) * activeVariables);
+    for (i = 0; i < activeVariables; i++) {
+      dmat[i] = tmalloc(sizeof(**dmat) * activeVariables);
+      length = 0;
+      for (j = 0; j < activeVariables; j++) {
+        dmat[i][j] = dmat0[activeIndex[i]][activeIndex[j]];
+        length += dmat[i][j] * dmat[i][j];
+      }
+      length = sqrt(length);
+      if (!isfinite(length) || length == 0) {
+        fprintf(stderr, "error: column %ld of the dmatFile is not a direction of the variables that may change\n",
+                activeIndex[i] + 1);
+        exit(1);
+      }
+      if (activeVariables < control->Variables)
+        for (j = 0; j < activeVariables; j++)
+          dmat[i][j] /= length;
+    }
+  }
+  nEval = rcdsMin(result, x, x, dx, lower, upper, dmat, activeVariables, target, readback->Tolerance, rcdsFunction,
+                  reportActive, param->nEvalMax, passes, noise, step, flags);
+  for (i = 0; i < activeVariables; i++) {
+    limitActiveValue(i, x + i);
+    paramValue[activeIndex[i]] = x[i];
+  }
+  if (dmat)
+    free_zarray_2d((void **)dmat, activeVariables, activeVariables);
+  free(x);
+  free(dx);
+  free(lower);
+  free(upper);
+  return nEval;
+}
+
 void setupOutputFile(SDDS_DATASET *outTable, COMMON_PARAM *param, char *outputFile, char *extraLogFile) {
   SDDS_DATASET extraLog;
   int32_t i, names=0, cols=0;
@@ -2451,6 +2689,8 @@ long WritePVValues(CONTROL_NAME *control, double *pValue) {
 
   if (!control->Variables)
     return 0;
+  if (refuseSetpoints(control, pValue))
+    return 1;
 
   for (i = 0; i < control->Knobs; i++) {
     k = control->Knob[i].pvIndex;

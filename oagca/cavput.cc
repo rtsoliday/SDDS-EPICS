@@ -60,6 +60,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -185,9 +186,12 @@ static bool useDirectCACharArrayPath(PV_VALUE *PVvalue, long PVs, long providerM
   return true;
 }
 
-static long putCACharArrayValues(PV_VALUE *PVvalue, long PVs, double pendIOTime,
+/* Puts the values of the array PVs only. The scalar PVs are moved to the start of the list
+   and PVs is set to their number, so that they can be put in the usual way. */
+static long putCACharArrayValues(PV_VALUE *PVvalue, long &PVs, double pendIOTime,
                                  unsigned long blunderAhead) {
   std::vector<chid> channels(PVs);
+  long scalars = 0;
 
   ca_task_initialize();
   ca_add_exception_event(oag_ca_exception_handler, NULL);
@@ -221,6 +225,10 @@ static long putCACharArrayValues(PV_VALUE *PVvalue, long PVs, double pendIOTime,
       fprintf(stderr, "Write access denied on : %s\n", PVvalue[j].name);
 
     unsigned long count = ca_element_count(channels[j]);
+    if (count == 1) {
+      std::swap(PVvalue[scalars++], PVvalue[j]);
+      continue;
+    }
     std::vector<unsigned char> values(count, 0);
     size_t length = strlen(PVvalue[j].value);
     if (count && length) {
@@ -244,6 +252,7 @@ static long putCACharArrayValues(PV_VALUE *PVvalue, long PVs, double pendIOTime,
   }
   ca_pend_event(0.5);
   ca_task_exit();
+  PVs = scalars;
   return 0;
 }
 #endif
@@ -434,7 +443,8 @@ int main(int argc, char **argv) {
     if (charArray && useDirectCACharArrayPath(PVvalue, PVs, providerMode)) {
       if (putCACharArrayValues(PVvalue, PVs, pendIOTime, blunderAhead))
         return EXIT_FAILURE;
-    } else {
+    }
+    if (PVs > 0) {
 #endif
 #if (EPICS_VERSION > 3)
       //Allocate memory for pva structure

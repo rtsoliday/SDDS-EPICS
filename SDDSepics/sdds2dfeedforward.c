@@ -110,7 +110,8 @@ typedef struct
 {
   long step, steps;              /* present step, total number of steps to do */
   long dryRun;                   /* for testing */
-  double interval;               /* interval in seconds between correction */
+  double interval;               /* time to wait between corrections, in seconds: without the time for averaging */
+  double correctionInterval;     /* interval in seconds from one correction to the next */
   double elapsedTime, epochTime; /* in seconds */
   long verbose, offsetOnly;
   double advance;
@@ -501,6 +502,11 @@ Link date: "__DATE__
   }
 #endif
 
+  if (loopParam.advance > 0 && !(loopParam.interval > 0)) {
+    fprintf(stderr, "-advance needs an -interval above 0.\n");
+    return (1);
+  }
+  loopParam.correctionInterval = loopParam.interval;
   if (aveParam.n > 1) {
     if (loopParam.interval < (aveParam.n - 1) * aveParam.interval) {
       fprintf(stderr, "Time interval between corrections (%e) is too short for the averaging requested (%ldx%e).\n", loopParam.interval, (aveParam.n - 1), aveParam.interval);
@@ -639,6 +645,11 @@ Link date: "__DATE__
                                                            &sdds2dfeedforwardGlobal->actuatorData, &loopParam, -1, NULL, &settingOutOfRange);
             for (iActuator = 0; iActuator < sdds2dfeedforwardGlobal->actuatorData.controlNames; iActuator++) {
               sdds2dfeedforwardGlobal->actuatorValueOffset[iActuator] = sdds2dfeedforwardGlobal->actuatorData.value[iActuator] - sdds2dfeedforwardGlobal->actuatorData.initialValue[iActuator];
+              if (!isfinite(sdds2dfeedforwardGlobal->actuatorValueOffset[iActuator])) {
+                fprintf(FPINFO, "Unable to compute the offset for %s: a value is not a number.\n", sdds2dfeedforwardGlobal->actuatorData.controlName[iActuator]);
+                fflush(FPINFO);
+                return (1);
+              }
               sdds2dfeedforwardGlobal->actuatorData.value[iActuator] = sdds2dfeedforwardGlobal->actuatorData.initialValue[iActuator];
             }
             if (loopParam.verbose) {
@@ -2412,10 +2423,10 @@ long ComputeNewActuatorValues(FEEDFORWARD_DATA *feedforwardData, CONTROL_DATA *r
     if (loopParam->advance > 0) {
       readback1Value += (readback1Data->value[ffGroup->readbackIndex] -
                         readback1Data->lastValue[ffGroup->readbackIndex]) /
-                       loopParam->interval * loopParam->advance;
+                       loopParam->correctionInterval * loopParam->advance;
       readback2Value += (readback2Data->value[ffGroup->readbackIndex] -
                         readback2Data->lastValue[ffGroup->readbackIndex]) /
-                       loopParam->interval * loopParam->advance;
+                       loopParam->correctionInterval * loopParam->advance;
       if (loopParam->verbose) {
         fprintf(FPINFO, "Readback value (%s, %s) is advanced from (%f, %f) to (%f, %f).\n",
                 ffGroup->readback1, ffGroup->readback2,
@@ -2498,7 +2509,8 @@ long ComputeNewActuatorValues(FEEDFORWARD_DATA *feedforwardData, CONTROL_DATA *r
   }
   for (iReadback = 0; iReadback < feedforwardData->groups; iReadback++) {
     ffGroup = feedforwardData->group + iReadback;
-    if (feedforwardData->flags & ACTUATOR_CHANGE_LIMIT) {
+    /* offsets are differences of table and actuator values, not changes to be made */
+    if (feedforwardData->flags & ACTUATOR_CHANGE_LIMIT && offsetMode != -1) {
       maxFracChange = 0;
       for (iActuator = 0; iActuator < ffGroup->actuators; iActuator++) {
         if (ffGroup->enablePVIndex[iActuator] != -1 &&
@@ -2549,6 +2561,17 @@ long ComputeNewActuatorValues(FEEDFORWARD_DATA *feedforwardData, CONTROL_DATA *r
                   enablePVData->test_upperLimit[enablePVIndex]);
           fflush(FPINFO);
         }
+        continue;
+      }
+      if (!isfinite(actuatorData->value[actuatorIndex])) {
+        /* as for a value out of range, no actuator is set */
+        *settingOutOfRange = 1;
+        fprintf(FPINFO, "Actuator %s setting value %f is not a number.\n",
+                ffGroup->actuator[iActuator], actuatorData->value[actuatorIndex]);
+        fflush(FPINFO);
+        /* later changes are relative to this value, but it is no offset */
+        if (offsetMode != -1)
+          actuatorData->value[actuatorIndex] = actuatorData->lastValue[actuatorIndex];
         continue;
       }
       if ((feedforwardData->flags & ACTUATOR_LOWER_LIMIT && actuatorData->value[actuatorIndex] < ffGroup->actuatorLowerLimit[iActuator]) ||

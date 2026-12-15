@@ -45,6 +45,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <inttypes.h>
 #include <map>
@@ -2096,11 +2097,65 @@ long count_chars(char *string, char c) {
   return i;
 }
 
+/*
+  Check a number before it is put to an integer field. putFrom<double>() does not, and would put some other number
+  if the value is too large or is not a number. Fractions are dropped, as before.
+*/
+static bool PutValueFits(PVA_OVERALL *pva, long index, epics::pvData::ScalarType type, double value) {
+  double lower, end; /* the largest value is below end */
+
+  switch (type) {
+  case epics::pvData::pvByte:
+    /* Channel Access has one type for signed and unsigned characters */
+    lower = -128;
+    end = 256;
+    break;
+  case epics::pvData::pvUByte:
+    lower = 0;
+    end = 256;
+    break;
+  case epics::pvData::pvShort:
+    lower = -32768;
+    end = 32768;
+    break;
+  case epics::pvData::pvUShort:
+    lower = 0;
+    end = 65536;
+    break;
+  case epics::pvData::pvInt:
+    lower = -2147483648.0;
+    end = 2147483648.0;
+    break;
+  case epics::pvData::pvUInt:
+    lower = 0;
+    end = 4294967296.0;
+    break;
+  case epics::pvData::pvLong:
+    lower = -9223372036854775808.0;
+    end = 9223372036854775808.0;
+    break;
+  case epics::pvData::pvULong:
+    lower = 0;
+    end = 18446744073709551616.0;
+    break;
+  default:
+    return true;
+  }
+  value = std::trunc(value);
+  if (value >= lower && value < end) /* false for NaN */
+    return true;
+  fprintf(stderr, "error: value (%.17g) for %s is out of range for its type (%s).\n", value, pva->pvaChannelNames[index].c_str(),
+          epics::pvData::ScalarTypeFunc::name(type));
+  return false;
+}
+
 long PutScalarValue(PVA_OVERALL *pva, long index, epics::pvData::PVFieldPtr PVFieldPtr) {
   epics::pvData::PVScalarPtr pvScalarPtr;
   pvScalarPtr = std::tr1::static_pointer_cast<epics::pvData::PVScalar>(PVFieldPtr);
   try {
     if (pva->pvaData[index].putData[0].values != NULL) {
+      if (!PutValueFits(pva, index, pvScalarPtr->getScalar()->getScalarType(), pva->pvaData[index].putData[0].values[0]))
+        return 1;
       pvScalarPtr->putFrom<double>(pva->pvaData[index].putData[0].values[0]);
     } else if (pva->pvaData[index].putData[0].stringValues != NULL &&
                pva->pvaData[index].putData[0].stringValues[0] != NULL) {
@@ -2142,9 +2197,12 @@ long PutScalarArrayValue(PVA_OVERALL *pva, long index, epics::pvData::PVFieldPtr
   try {
     if (pva->pvaData[index].putData[0].values != NULL ||
         (pva->pvaData[index].numPutElements == 0 && pva->pvaData[index].numeric)) {
+      epics::pvData::ScalarType type = pvScalarArrayPtr->getScalarArray()->getElementType();
       epics::pvData::shared_vector<double> values(pva->pvaData[index].numPutElements);
       for (n = 0; n < pva->pvaData[index].numPutElements; n++) {
         values[n] = pva->pvaData[index].putData[0].values[n];
+        if (!PutValueFits(pva, index, type, values[n]))
+          return 1;
       }
       pvScalarArrayPtr->setLength(pva->pvaData[index].numPutElements);
       pvScalarArrayPtr->putFrom(freeze(values));
@@ -2222,11 +2280,12 @@ long PutNTEnumValue(PVA_OVERALL *pva, long index) {
               }
             }
           } else {
-            enumindex = (int)pva->pvaData[index].putData[0].values[0];
-            if ((enumindex < 0) || (enumindex >= numChoices)) {
-              fprintf(stderr, "error: value (%d) for %s is out of range.\n", enumindex, pva->pvaChannelNames[index].c_str());
+            double value = std::trunc(pva->pvaData[index].putData[0].values[0]);
+            if (!(value >= 0 && value < numChoices)) { /* true for NaN */
+              fprintf(stderr, "error: value (%.17g) for %s is out of range.\n", value, pva->pvaChannelNames[index].c_str());
               return (1);
             }
+            enumindex = (int)value;
           }
           pvEnumerated.setIndex(enumindex);
           pvEnumerated.detach();

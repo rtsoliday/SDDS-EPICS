@@ -292,7 +292,10 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
                waveforms. <type>=readback, offset, actuator or ffSetpoint or test.
                The waveform file contains "WaveformPV" parameter,
                "DeviceName" and "Index" columns, which is the index of DeviceName in
-               the vector. Note that for actuators, if the reading and writing name are
+               the vector. If the waveform has more elements than the file has rows, Index
+               must be 0, 1, 2 and so on; otherwise the program stops without writing.
+               Elements of an actuator waveform without a matching actuator keep their
+               values. Note that for actuators, if the reading and writing name are
                different, two parameters "ReadWaveformPV" and "WriteWaveformPV"
                should be given. For testing waveforms, there are two additional required columns:
                MaximumValue and MinimumValue, and one optional short column - Ignore:

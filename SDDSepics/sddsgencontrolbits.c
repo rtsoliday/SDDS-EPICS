@@ -1526,7 +1526,7 @@ void GenerateReceiverBitsFromPreset(long planeMode, long accumulatorMode, long c
     bit1 = ((int)MODULO(i + deadTimeSlots - turnMarkerOffset, 2 * turnMarkerInterval) / turnMarkerInterval);
     bit11 = ((int)MODULO(i + deadTimeSlots, 2 * turnMarkerInterval) / turnMarkerInterval);
     bit12 = ((int)(i / turnMarkerInterval)) % 2;
-    bit2 = ((int)MODULO(i + deadTimeSlots - turnMarkerOffset, 4 * turnMarkerInterval) / turnMarkerInterval);
+    bit2 = ((int)MODULO(i + deadTimeSlots - turnMarkerOffset, 4 * turnMarkerInterval) / (2 * turnMarkerInterval));
     bit21 = ((int)MODULO(i + deadTimeSlots, 4 * turnMarkerInterval) / (2 * turnMarkerInterval));
     bit22 = ((int)(i / (2 * turnMarkerInterval))) % 2;
     switch (planeMode) {

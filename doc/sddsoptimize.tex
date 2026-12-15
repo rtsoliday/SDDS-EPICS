@@ -175,7 +175,10 @@ Also two more columns and two parameters are defined:
   \item {\tt -conditioning=<script>} --- Conditioning script executed before optimization.
   \item {\tt -simplex} --- Parameters for simplex optimization.
   \item {\tt -rcds} --- Parameters for robust conjugate direction search.
-  \item {\tt -1dscan} --- Parameters for one-dimensional scan optimization.
+  \item {\tt -1dscan} --- Parameters for one-dimensional scan optimization. \newline
+        With every method, variables with {\tt Disable}=1 or equal limits are not moved, and
+        no variable is set to a value outside of its limits or to NaN. The program stops
+        before the first change if an initial value is outside of the limits.
   \item {\tt -dryRun} --- Compute settings without applying them.
   \item {\tt -verbose} --- Print additional progress information.
   \item {\tt -target=<value>} --- Target value for RMS of measurement PVs.

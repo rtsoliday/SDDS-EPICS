@@ -62,7 +62,7 @@ usage: sddspvacontrollaw <inputfile> [-searchPath=<dir-path>] [-actuatorColumn=<
   \item {\tt -controlLogFile} --- write actuator changes to a log file.
   \item {\tt -glitchLogFile} --- log data when RMS thresholds are exceeded.
   \item {\tt -CASecurityTest} --- verify write access to control PVs.
-  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars. All pages of a waveform test file are used, one for each waveform PV.
+  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars. All pages of a waveform test file are used, one for each waveform PV. A waveform file needs one row for each element. Elements of an actuator waveform without a matching actuator keep their values.
   \item {\tt -verbose} --- print extra information.
   \item {\tt -dryRun} --- compute corrections without writing to actuators.
 \end{itemize}

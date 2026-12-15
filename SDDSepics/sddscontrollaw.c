@@ -879,6 +879,8 @@ typedef struct
   int32_t **readbackIndex, *waveformLength;
   double **waveformData;
   double *readbackValue; /*the index is consistent with that of readbacks */
+  int32_t *writeLength;  /* elements of the write PV, or of the file if it has more */
+  double **writeData;
 } WAVE_FORMS;
 
 typedef struct
@@ -1388,7 +1390,9 @@ waveforms=<filename>,<type> the waveform file name, and the type of\n\
                waveforms. <type>=readback, offset, actuator or ffSetpoint or test.\n\
                The waveform file contains \"WaveformPV\" parameter, \n\
                \"DeviceName\" and \"Index\" columns, which is the index of DeviceName in \n\
-               the vector. Note that for actuators, if the reading and writing name are\n\
+               the vector. If the waveform has more elements than the file has rows, Index\n\
+               must be 0, 1, 2 and so on. Elements of an actuator waveform without\n\
+               a matching actuator keep their values. Note that for actuators, if the reading and writing name are\n\
                different, two parameters \"ReadWaveformPV\" and \"WriteWaveformPV\" \n\
                should be given. For testing waveforms, there are two additional required columns: \n\
                MaximumValue and MinimumValue, and one optional short column - Ignore: \n\
@@ -4578,34 +4582,22 @@ long initializeHistories(CORRECTION *compensation) {
   long i, j;
   CONTROL_NAME *control;
   long aorder, border;
-  double *initial;
   
   if (!compensation->coefFile)
     return 0;
   control = compensation->control;
-  initial = control->initial; /* need this to initialize all history values */
   aorder = control->historyFiltered->n - 1;
   border = control->history->n - 1;
 
-  if (!initial) {
-    FreeEverything();
-    SDDS_Bomb("Something wrong with initial values in call to initializeHistories");
-  }
-  
-  /*   control->history->a[i][0] is supposed to be the x in the difference equation
+  /* history holds x and historyFiltered holds y of the difference equation
       a0 y[n] + a1 y[n-1] + a2 y[n-2] + ... = b0 x[n]  + b1 x[n-1] + b2 x[n-2] + ...
-   */
+     Both are changes of the actuators, not actuator values. No change has been made
+     before the first step, so they start from zero. */
   for (j = 0; j < control->n; j++) {
-    for (i = 0; i <= border; i++) {
-      control->history->a[i][j] = initial[j];
-    }
+    for (i = 0; i <= border; i++)
+      control->history->a[i][j] = 0.0;
     for (i = 0; i <= aorder; i++)
-      /* A reset filter signal command if one will ever be created, would have to 
-         transfer present values to the a and b */
-  /*   control->historyFiltered->a[i][0] is supposed to be the y in the difference equation
-      a0 y[n] + a1 y[n-1] + a2 y[n-2] + ... = b0 x[n]  + b1 x[n-1] + b2 x[n-2] + ...
-   */
-      control->historyFiltered->a[i][j] =  initial[j];
+      control->historyFiltered->a[i][j] = 0.0;
   }
   return 0;
 }
@@ -7006,6 +6998,8 @@ void initializeWaveforms(WAVE_FORMS *wave_forms) {
   wave_forms->readbackValue = NULL;
   wave_forms->channelInfo = NULL;
   wave_forms->writeChannelInfo = NULL;
+  wave_forms->writeLength = NULL;
+  wave_forms->writeData = NULL;
 }
 
 void setupData(CORRECTION *correction,
@@ -7551,8 +7545,97 @@ void readOffsetPV(char **offsetPVs, long n, char **controlName, char *PVOffsetFi
   }
 }
 
+#if !defined(DBAccess)
+static volatile long waveformCount; /* static, as a late answer may still set it */
+
+static void waveformCountCallback(struct event_handler_args args) {
+  waveformCount = args.status == ECA_NORMAL ? args.count : -2;
+}
+#endif
+
+/**
+ * @brief Get the number of elements that a waveform PV holds at present.
+ *
+ * This can be less than the maximum, which is what ca_element_count() returns.
+ */
+static long presentWaveformLength(char *PV, CHANNEL_INFO *channelInfo, double pendIOTime) {
+#if defined(DBAccess)
+  long count = channelInfo->channelID.no_elements;
+  double *data;
+
+  if ((data = malloc(sizeof(*data) * count)) == NULL) {
+    fprintf(stderr, "memory allocation failure\n");
+    FreeEverything();
+    exit(1);
+  }
+  if (dbGetField(&channelInfo->channelID, DBR_DOUBLE, data, NULL, &count, NULL))
+    count = -1;
+  free(data);
+#else
+  long count;
+  double waited;
+
+  waveformCount = -1;
+  /* 0 asks for the present number of elements */
+  if (ca_array_get_callback(DBR_DOUBLE, 0, channelInfo->channelID, waveformCountCallback, NULL) != ECA_NORMAL)
+    return ca_element_count(channelInfo->channelID);
+  ca_flush_io();
+  for (waited = 0; waveformCount == -1 && waited < pendIOTime; waited += 0.01)
+    ca_pend_event(0.01);
+  count = waveformCount;
+#endif
+  if (count < 0) {
+    fprintf(stderr, "error: unable to get the number of elements of %s.\n", PV);
+    FreeEverything();
+    exit(1);
+  }
+  return count;
+}
+
+/* returns 1 if the indexes, in any order, are 0, 1, 2 ... n-1 */
+static short indexesAreElements(int32_t *index, long n) {
+  long i;
+  short *seen, result = 1;
+
+  if ((seen = calloc(n, sizeof(*seen))) == NULL) {
+    fprintf(stderr, "memory allocation failure\n");
+    FreeEverything();
+    exit(1);
+  }
+  for (i = 0; i < n && result; i++) {
+    if (index[i] < 0 || index[i] >= n || seen[index[i]])
+      result = 0;
+    else
+      seen[index[i]] = 1;
+  }
+  free(seen);
+  return result;
+}
+
+/**
+ * @brief Compare the rows of a page of a waveform file with the waveform PV.
+ *
+ * The rows are sorted by Index and then stand for the first elements of the waveform. If there are
+ * fewer rows than elements, this is only right if Index is 0, 1, 2 ... Otherwise it is not
+ * known which elements are missing, and values would go to or come from the wrong devices.
+ *
+ * @return Number of elements that the PV holds at present.
+ */
+static long checkWaveformLength(char *PV, CHANNEL_INFO *channelInfo, long rows, short indexOkay, double pendIOTime) {
+  long count = presentWaveformLength(PV, channelInfo, pendIOTime);
+
+  if (count > rows && !indexOkay) {
+    fprintf(stderr, "Error: %s has %ld elements, but the waveform file has %ld rows for it and Index is not 0 to %ld. Give one row for each element.\n",
+            PV, count, rows, rows - 1);
+    FreeEverything();
+    exit(1);
+  }
+  return count;
+}
+
 void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose, double pendIOTime) {
   long i, j, n, k, m, unmatched, samePV = 0;
+  short *indexOkay = NULL;
   char **DeviceNames, **readback, **controlName;
   int32_t *index;
   SDDS_DATASET dataset;
@@ -7705,6 +7788,13 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
         wave_forms->writeChannelInfo[m].waveformData = wave_forms->waveformData[m];
       }
 
+      if ((indexOkay = SDDS_Realloc(indexOkay, sizeof(*indexOkay) * (m + 1))) == NULL) {
+        fprintf(stderr, "memory allocation failure\n");
+        FreeEverything();
+        exit(1);
+      }
+      indexOkay[m] = indexesAreElements(index, rows);
+
       /* sort the bpms by the index in waveform */
       SortBPMsByIndex(&DeviceNames, index, rows);
       for (j = 0; j < rows; j++) {
@@ -7747,6 +7837,27 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
       fprintf(stderr, "Set up connections for writinging waveform.\n");
     SetupRawCAConnection(wave_forms->writeWaveformPV, wave_forms->writeChannelInfo, wave_forms->waveforms, pendIOTime);
   }
+  if ((wave_forms->writeLength = calloc(wave_forms->waveforms, sizeof(*wave_forms->writeLength))) == NULL ||
+      (wave_forms->writeData = calloc(wave_forms->waveforms, sizeof(*wave_forms->writeData))) == NULL) {
+    fprintf(stderr, "memory allocation failure\n");
+    FreeEverything();
+    exit(1);
+  }
+  for (m = 0; m < wave_forms->waveforms; m++) {
+    long count;
+
+    rows = wave_forms->waveformLength[m];
+    count = checkWaveformLength(wave_forms->waveformPV[m], &wave_forms->channelInfo[m], rows, indexOkay[m], pendIOTime);
+    if (wave_forms->writeWaveformPV != wave_forms->waveformPV)
+      count = checkWaveformLength(wave_forms->writeWaveformPV[m], &wave_forms->writeChannelInfo[m], rows, indexOkay[m], pendIOTime);
+    wave_forms->writeLength[m] = MAX(rows, count);
+    if ((wave_forms->writeData[m] = malloc(sizeof(double) * wave_forms->writeLength[m])) == NULL) {
+      fprintf(stderr, "memory allocation failure\n");
+      FreeEverything();
+      exit(1);
+    }
+  }
+  free(indexOkay);
   for (k = unmatched = 0; k < n; k++) {
     if (!CONTROL->waveformMatchFound[k]) {
       unmatched++;
@@ -8411,8 +8522,19 @@ void cleanupWaveforms(WAVE_FORMS *wave_forms) {
       if (wave_forms->waveformData)
         if (wave_forms->waveformData[i])
           free(wave_forms->waveformData[i]);
+      if (wave_forms->writeData)
+        if (wave_forms->writeData[i])
+          free(wave_forms->writeData[i]);
     }
     wave_forms->waveforms = 0;
+    if (wave_forms->writeData) {
+      free(wave_forms->writeData);
+      wave_forms->writeData = NULL;
+    }
+    if (wave_forms->writeLength) {
+      free(wave_forms->writeLength);
+      wave_forms->writeLength = NULL;
+    }
     if (wave_forms->waveformData) {
       free(wave_forms->waveformData);
       wave_forms->waveformData = NULL;
@@ -8596,7 +8718,7 @@ void cleanupTestWaveforms(WAVEFORM_TESTS *waveform_tests) {
 }
 
 long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, double pendIOTime) {
-  long i, n, length, j, k;
+  long i, n, length, j, k, keep;
   char **PVs;
   CHANNEL_INFO *channelInfo;
 
@@ -8606,18 +8728,53 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   n = controlWaveforms->waveforms;
   PVs = controlWaveforms->writeWaveformPV;
   channelInfo = controlWaveforms->writeChannelInfo;
+
+  /* A waveform can only be written as a whole. Elements without a matching actuator must
+     keep their values, so get the present values of the PV that is written. */
+  *(channelInfo[0].count) = n;
+  for (i = 0; i < n; i++) {
+    length = controlWaveforms->writeLength[i];
+    keep = length > controlWaveforms->waveformLength[i];
+    for (j = 0; j < controlWaveforms->waveformLength[i] && !keep; j++)
+      keep = controlWaveforms->readbackIndex[i][j] < 0;
+    if (!keep)
+      continue;
+    channelInfo[i].flag = 0;
+#if !defined(DBAccess)
+    if (ca_state(channelInfo[i].channelID) != cs_conn) {
+      fprintf(stderr, "Error, no connection for %s\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
+    if (ca_array_get(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->writeData[i]) != ECA_NORMAL) {
+#else
+    if (dbGetField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->writeData[i], NULL, &length, NULL)) {
+#endif
+      fprintf(stderr, "error: unable to get value for %s.\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
+  }
+#if !defined(DBAccess)
+  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
+    fprintf(stderr, "pendIOerror: unable to get waveform PV values\n");
+    FreeEverything();
+    exit(1);
+  }
+#endif
+  *(channelInfo[0].count) = 0;
+
   for (i = 0; i < n; i++) {
     length = controlWaveforms->waveformLength[i];
     for (j = 0; j < length; j++) {
       k = controlWaveforms->readbackIndex[i][j];
-      controlWaveforms->waveformData[i][j] = 0;
       if (k >= 0) {
         if (!isfinite(control->value[0][k])) {
           fprintf(stderr, "error: NaN or Inf found after matrix-readback multiplication (if none was found in the readbacks, which would be printed before this error message, check the matrix). Execution aborted.\n");
           FreeEverything();
           exit(1);
         }
-        controlWaveforms->waveformData[i][j] = control->value[0][k];
+        controlWaveforms->writeData[i][j] = control->value[0][k];
       }
     }
   }
@@ -8626,7 +8783,7 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
 #endif
   *(channelInfo[0].count) = n;
   for (i = 0; i < n; i++) {
-    length = controlWaveforms->waveformLength[i];
+    length = controlWaveforms->writeLength[i];
     channelInfo[i].flag = 0;
 #if !defined(DBAccess)
     if (ca_state(channelInfo[i].channelID) != cs_conn) {
@@ -8634,9 +8791,9 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
       FreeEverything();
       exit(1);
     }
-    if (ca_array_put(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->waveformData[i]) != ECA_NORMAL) {
+    if (ca_array_put(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->writeData[i]) != ECA_NORMAL) {
 #else
-    if (dbPutField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->waveformData[i], length)) {
+    if (dbPutField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->writeData[i], length)) {
 #endif
       fprintf(stderr, "error: unable to put waveform for %s.\n", PVs[i]);
       FreeEverything();

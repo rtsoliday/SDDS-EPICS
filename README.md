@@ -94,6 +94,33 @@ Advanced Photon Source.
   leaves empty rows or stops with a row number error.
 - [`sddswmonitor`](doc/sddswmonitor.tex) calculates correct `-rms` and
   `-bandwidthLimitedRMS` values for waveforms of type `long`.
+- [`sddscontrollaw`](doc/sddscontrollaw.tex) with `-filterFile` no longer
+  moves actuators when there is no error. The filter started from the actuator
+  values, although it works on changes. Loops that were tuned with the old
+  behavior need a check.
+- [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex) uses all `b` coefficients of
+  a filter. Those of a higher order than the last `a` were ignored. On Windows
+  it waits for `-interval` between corrections, which it did not do.
+- `sddscontrollaw` and `sddspvacontrollaw` keep the values of actuator waveform
+  elements that have no matching actuator, instead of setting them to 0, and no
+  longer cut the waveform to the rows in the file. `sddscontrollaw` stops if a
+  waveform has more elements than the file has rows and `Index` is not 0, 1, 2
+  and so on. `sddspvacontrollaw` now works with a single `WaveformPV`.
+- [`sddsoptimize`](doc/sddsoptimize.tex) stays within the limits with `-1dscan`
+  and `-rcds`, and does not move variables that have `Disable`=1 or equal
+  limits. It never writes NaN.
+- `sddsfeedforward` and `sdds2dfeedforward` use the full interval between
+  corrections for `-advance`. With `-averageOf` the ramp rate was too high, or
+  NaN was written. With `-offsetOnly`, `ActuatorChangeLimit` no longer limits
+  the offset, which moved the actuator without a change of the readback. If a
+  new setpoint is NaN or infinite, no actuator is changed. If this happens
+  while the offsets are computed, the program stops.
+- [`sddsgencontrolbits`](doc/sddsgencontrolbits.tex) with `-planeMode=xy2`
+  switches the plane every two turns and no longer changes the accumulator bit.
+- [`cavput`](doc/cavput.tex) reports an error if an integer PV cannot hold the
+  value, and sends nothing. Previously it wrote another number. The other
+  PVAccess programs that write PVs do the same. On Windows, `-charArray` no
+  longer sets scalar PVs to 0.
 
 ## Repository layout
 
