@@ -18,7 +18,7 @@ PROD = MV20image2sdds sddssnapshot sddscontrollaw sddscaramp sddsgencontrolbits 
        sddsalarmlog toggle sddslogger sddsfeedforward sdds2dfeedforward sddsglitchlogger sddsoptimize \
        sddspvtest sddslogonchange  sddswput sddsbcontrol sddscasr sddsimagemonitor makesrbump \
        sddsexperiment sddsvexperiment sddspvalogger sddswget sddspvasaverestore sddspermissive \
-       sddspvaglitchlogger sddscainfo sddspvacontrollaw
+       sddspvaglitchlogger sddscainfo sddspvacontrollaw sumSignalLifetime
 
 # sddsSoftIOC (Soft IOC wrapper compatible with sddspcas input files)
 PROD += sddsSoftIOC
@@ -75,6 +75,7 @@ sddspvaglitchlogger_SRC = sddspvaglitchlogger.cc SDDSepics.c pvaSDDS.cc
 sddscainfo_SRC = sddscainfo.cc pvaSDDS.cc
 sddspermissive_SRC = sddspermissive.cc pvaSDDS.cc
 sddspvacontrollaw_SRC = sddspvacontrollaw.cc pvaSDDS.cc
+sumSignalLifetime_SRC = sumSignalLifetime.c SDDSepics.c
 
 sddsSoftIOC_SRC = sddsSoftIOC.cc
 
@@ -134,7 +135,7 @@ ifeq ($(OS), Windows)
   PROD_SYS_LIBS += $(EPICS_LIBS) ws2_32.lib
   LIB_LINK_DIRS += -LIBPATH:$(SDDS_REPO)/lib/$(OS)-$(ARCH) -LIBPATH:$(EPICS_BASE)/lib/$(EPICS_HOST)-$(EPICS_ARCH)
 endif
-CUSTOM_LINK_PRODUCTS += sddssynchlog sddsmonitor sddsstatmon sddsvmonitor sddswmonitor BPS16monitor squishPVs sddsalarmlog toggle sddslogger sddsfeedforward sdds2dfeedforward sddspcas sddsglitchlogger sddsoptimize sddspvtest sddslogonchange sddswput sddsbcontrol sddscasr sddsimagemonitor makesrbump sddsexperiment sddsvexperiment sddspvalogger sddswget sddspvasaverestore sddspvaglitchlogger sddscainfo sddspermissive sddspvacontrollaw sddsSoftIOC
+CUSTOM_LINK_PRODUCTS += sddssynchlog sddsmonitor sddsstatmon sddsvmonitor sddswmonitor BPS16monitor squishPVs sddsalarmlog toggle sddslogger sddsfeedforward sdds2dfeedforward sddspcas sddsglitchlogger sddsoptimize sddspvtest sddslogonchange sddswput sddsbcontrol sddscasr sddsimagemonitor makesrbump sddsexperiment sddsvexperiment sddspvalogger sddswget sddspvasaverestore sddspvaglitchlogger sddscainfo sddspermissive sddspvacontrollaw sumSignalLifetime sddsSoftIOC
 
 # Compile legacy input readers for compatibility tests without changing the
 # production program list. These programs stay in OBJ_DIR and are not
@@ -262,6 +263,8 @@ $(OBJ_DIR)/sddspermissive$(EXEEXT): $(sddspermissive_OBJS) $(PROD_DEPS)
 $(OBJ_DIR)/sddspvacontrollaw$(EXEEXT): $(sddspvacontrollaw_OBJS) $(PROD_DEPS)
 	$(LINKEXE) $(OUTPUTEXE) $(sddspvacontrollaw_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)
 
+$(OBJ_DIR)/sumSignalLifetime$(EXEEXT): $(sumSignalLifetime_OBJS) $(PROD_DEPS)
+	$(LINKEXE) $(OUTPUTEXE) $(sumSignalLifetime_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)
 
 $(OBJ_DIR)/sddsSoftIOC$(EXEEXT): $(sddsSoftIOC_OBJS) $(PROD_DEPS)
 	$(LINKEXE) $(OUTPUTEXE) $(sddsSoftIOC_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)
