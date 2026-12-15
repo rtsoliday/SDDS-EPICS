@@ -45,7 +45,7 @@ The command line utility logMessage is provided to permit simple, command line s
 
  The logDaemon may be started anywhere on a subnet. It is a single-threaded, UDP based server. Various environment variables and/or command-line options specify what port to use, where the log file directory is, etc.... Most importantly, a configuration file is read which specifies how incoming log messages are to be distributed among one or more files based on the various tag values, and whether e-mail should be sent.
 
-The client library will broadcast for the logDaemon using a specific id. The logDaemon with that id will respond, notifying the client library of its IP address and port. All subsequent log messages are transmitted via a single UDP packet, and are acknowledged with a single UDP packet.
+By default, the client library broadcasts a registration request for a specific service ID. The matching logDaemon responds with its address and port. With \verb|LOG_HOST| set and an explicit service ID, the client sends the registration request directly to that host. The server checks the source and tag list in both cases. With \verb|LOG_HOST| set and no service ID, clients use the existing source registration on that host. Each subsequent message and acknowledgment uses one UDP packet.
 
 The logDaemon can be configured to write a simple ascii file format, one log message per line, or to write an SDDS format log file.
 

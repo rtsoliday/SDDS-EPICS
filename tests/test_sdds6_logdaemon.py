@@ -40,7 +40,7 @@ def test_logdaemon_validates_existing_enum_log(tmp_path: Path, field: str) -> No
   port = _unused_logdaemon_port()
   service = f"pytest-enum-{os.getpid()}"
   environment = os.environ.copy()
-  environment.update({"LOG_PORT": str(port), "LOG_SERVER_ID": service})
+  environment.update({"LOG_HOST": "127.0.0.1", "LOG_PORT": str(port), "LOG_SERVER_ID": service})
   before = _process_ids_for_executable(daemon)
   processes: set[int] = set()
   errors = tmp_path / "logDaemon.stderr"

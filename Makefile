@@ -47,7 +47,7 @@ DIRS += runcontrol
 DIRS += logDaemon
 DIRS += SDDSepics
 
-SDDS_TEST_TOOL_NAMES = sdds2stream sddsquery
+SDDS_TEST_TOOL_NAMES = sdds2stream sddsquery sddscast
 # OBJ_DIR comes from Makefile.rules, so DEV_BUILD=1 selects the same -dev
 # directory that the SDDSaps makefile uses.
 SDDS_TEST_TOOL_TARGETS = $(addprefix $(OBJ_DIR)/,$(addsuffix $(EXEEXT),$(SDDS_TEST_TOOL_NAMES)))
@@ -121,6 +121,10 @@ SDDSepics: logDaemon
 
 test-binaries: all
 	$(MAKE) -C rampload test-programs
+	# The SDDSaps helper programs link these libraries even in a clean sibling tree.
+	$(MAKE) -C $(SDDS_REPO)/2d_interpolate/nn
+	$(MAKE) -C $(SDDS_REPO)/2d_interpolate/csa
+	$(MAKE) -C $(SDDS_REPO)/xlslib
 	$(MAKE) -C $(SDDS_REPO)/SDDSaps $(OBJ_DIR) install-programs INSTALL_PROGRAMS="$(SDDS_TEST_TOOL_TARGETS)"
 	$(MAKE) -C SDDSepics test-programs
 

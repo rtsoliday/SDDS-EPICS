@@ -18,14 +18,7 @@ cavget_SRC = cavget.cc pvMultList.c pvaSDDS.cc
 cavput_SRC = cavput.cc pvMultList.c pvaSDDS.cc
 cawait_SRC = cawait.cc pvaSDDS.cc
 
-ifneq ($(wildcard $(DD)../.svn),)
-  SVN_VERSION=$(shell svnversion .)
-  ifeq ($(SVN_VERSION),)
-    SVN_VERSION=unknown
-  endif
-else
-  SVN_VERSION=GIT_$(shell git log --oneline | wc -l | sed 's/^[[:space:]]*//')
-endif
+include ../Makefile.version
 
 CFLAGS += -I$(EPICS_BASE)/include  -I$(SDDS_REPO)/include -I$(OBJ_DIR) -DSVN_VERSION=\"$(SVN_VERSION)\" -DACCESS_SECURITY -D_NO_PROTO
 override CXXFLAGS += -I$(EPICS_BASE)/include -I$(SDDS_REPO)/include -I$(OBJ_DIR) -DSVN_VERSION=\"$(SVN_VERSION)\" -DACCESS_SECURITY -D_NO_PROTO

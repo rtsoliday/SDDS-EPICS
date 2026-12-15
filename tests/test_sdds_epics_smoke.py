@@ -44,6 +44,7 @@ SPECIALIZED_SDDS_EPICS_PROGRAMS = [
   "sddspvaglitchlogger",
   "sddspvacontrollaw",
   "sddspcas",
+  "sumSignalLifetime",
 ]
 
 

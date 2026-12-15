@@ -116,6 +116,7 @@ def test_logdaemon_client_library_and_logmessage(tmp_path: Path, mode: str) -> N
   environment.update(
     {
       "LOG_PORT": str(port),
+      "LOG_HOST": "127.0.0.1",
       "LOG_SERVER_ID": service_id,
     }
   )
@@ -185,6 +186,10 @@ def test_logdaemon_client_library_and_logmessage(tmp_path: Path, mode: str) -> N
       time.sleep(0.05)
     assert log_files
     assert "hello world" in log_files[0].read_text(encoding="utf-8")
+
+    # Omitting the service ID still supports an already registered source.
+    _run([str(log_message), "-sourceId=cli", "-tag=message", "direct host"], environment)
+    assert "direct host" in log_files[0].read_text(encoding="utf-8")
   finally:
     if parent.poll() is None:
       parent.terminate()

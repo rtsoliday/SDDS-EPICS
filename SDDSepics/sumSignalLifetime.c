@@ -26,7 +26,8 @@
  * injections.  If no injection is seen within (1+lateFraction) periods of the
  * last update, an update is made anyway from the data accumulated since the
  * last injection, so that the lifetime is refreshed at roughly the injection
- * period even when injections are skipped.
+ * period even when injections are skipped. Each contributing BPM must have
+ * a valid reading and a new sample in the fit since the last update check.
  *
  * Results are optionally written to an SDDS log file and/or to a PV.  The log
  * file also gives statistics of the sum signals over all BPMs (mean, standard
@@ -141,6 +142,8 @@ signal between injections and taking the median of the per-BPM lifetimes.\n\n\
 -guard             Time before an injection during which data is ignored. Default: 0.1 s.\n\
 -minimumSamples    Minimum number of samples needed to fit a BPM. Default: 10.\n\
 -minimumBPMs       Minimum number of valid BPMs needed for an update. Default: 3.\n\
+                   Each must contribute a new sample since the previous check.\n\
+                   Otherwise no result is logged or posted to the lifetime PV.\n\
 -minimumSum        BPMs whose mean sum signal is not above this value are ignored.\n\
                    Default: 0.\n\
 -maximumFitInterval\n\
@@ -209,6 +212,7 @@ typedef struct
   chid channelID;
   double *t, *S;
   long nSamples, maxSamples;
+  short readingValid; /* Last poll succeeded and was not in INVALID alarm. */
   epicsTimeStamp lastStamp;
   struct dbr_time_double reading;
   /* Used only for other (non-sum-signal) PVs */
@@ -272,7 +276,7 @@ void discardSamplesBefore(BPM_DATA *bpm, long nBPMs, double tStart);
 long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, short everyReading);
 void computeChannelStatistics(BPM_DATA *pv, long nPVs, double tStart, double tEnd);
 long endsWith(char *string, char *suffix);
-long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double tStart, double tEnd,
+long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double tStart, double tEnd, double freshSince,
                      long minimumSamples, long minimumBPMs, double minimumSum, double unitsFactor,
                      double stepThreshold, double binWidth);
 /* Additional PVs read at each update and logged in the output file */
@@ -710,14 +714,14 @@ int main(int argc, char **argv) {
       tFitStart = fitStartTime;
       tFitEnd = tInjFirst - guard;
       computeChannelStatistics(other, nOther, tFitStart, tFitEnd);
-      if (computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd,
+      if (computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd, lastUpdateTime,
                           minimumSamples, minimumBPMs, minimumSum, unitsFactor[unitsCode],
                           stepThreshold, stepBinWidth)) {
         step++;
       } else {
         injection = -1;
         if (verbose)
-          fprintf(stderr, "Injection %.0f: insufficient data for lifetime update\n", injectionCount);
+          fprintf(stderr, "Injection %.0f: insufficient fresh data for lifetime update\n", injectionCount);
       }
       fitStartTime = tInjLast + holdoff;
       discardSamplesBefore(bpm, nBPMs, fitStartTime);
@@ -731,14 +735,14 @@ int main(int argc, char **argv) {
       tFitStart = fitStartTime;
       tFitEnd = now;
       computeChannelStatistics(other, nOther, tFitStart, tFitEnd);
-      if (computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd,
+      if (computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd, lastUpdateTime,
                           minimumSamples, minimumBPMs, minimumSum, unitsFactor[unitsCode],
                           stepThreshold, stepBinWidth)) {
         step++;
       } else {
         injection = -1;
         if (verbose)
-          fprintf(stderr, "Periodic update: insufficient data for lifetime update\n");
+          fprintf(stderr, "Periodic update: insufficient fresh data for lifetime update\n");
       }
       lastUpdateTime = now;
     } else
@@ -928,6 +932,7 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
 
   requested = tmalloc(sizeof(*requested) * nBPMs);
   for (j = 0; j < nBPMs; j++) {
+    bpm[j].readingValid = 0;
     requested[j] = 0;
     if (ca_state(bpm[j].channelID) != cs_conn)
       continue;
@@ -947,6 +952,7 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
   for (j = 0; j < nBPMs; j++) {
     if (!requested[j] || bpm[j].reading.severity == INVALID_ALARM)
       continue;
+    bpm[j].readingValid = 1;
     if (everyReading) {
       addSample(bpm + j, tLocal, bpm[j].reading.value * bpm[j].scale);
       nNew++;
@@ -1198,7 +1204,7 @@ long findSteps(double *x, double *y, long n, double threshold, long minSegment, 
  * @return 1 if a lifetime was computed, 0 if too few BPMs had valid fits.
  */
 #define MAX_STEPS 20
-long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double tStart, double tEnd,
+long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double tStart, double tEnd, double freshSince,
                      long minimumSamples, long minimumBPMs, double minimumSum, double unitsFactor,
                      double stepThreshold, double binWidth) {
   static double *lifetime = NULL, *meanS = NULL, *x = NULL, *y = NULL;
@@ -1223,6 +1229,10 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
       ;
     meanS[j] = 0;
     if ((n = k1[j] - k0[j]) < minimumSamples)
+      continue;
+    /* Keep the full fit window, but never republish an unchanged sample set.
+       Check the last in-window timestamp, not a reading past the guard. */
+    if (!bpm[j].readingValid || bpm[j].t[k1[j] - 1] < freshSince)
       continue;
     for (k = k0[j]; k < k1[j]; k++)
       meanS[j] += bpm[j].S[k];
@@ -1379,7 +1389,8 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
           boundary[m++] = boundary[i];
       nb = m;
     }
-    if (n < minimumSamples || !pooledSegmentFit(x, y, n, boundary, nb, &slope, &rss, NULL) || slope == 0)
+    if (n < minimumSamples || x[n - 1] < freshSince ||
+        !pooledSegmentFit(x, y, n, boundary, nb, &slope, &rss, NULL) || slope == 0)
       continue;
     lifetime[nUsed++] = -1 / slope / unitsFactor;
     totalSamples += n;

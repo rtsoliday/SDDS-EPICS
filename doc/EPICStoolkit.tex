@@ -95,6 +95,7 @@ the present state and the states in one or more SDDS files.
         many runs in order to compile a history of faults statistics.
   \item \progref{sddslogger} --- Reads values of process variables and writes them to a file at regular intervals. Similar to sddsmonitor but it generates less network traffic.
   \item \progref{sddslogonchange} --- Records only the values of process variables that change. This reduces the output file size if process variables do not change often.
+  \item \progref{sumSignalLifetime} --- Estimates beam lifetime from BPM sum signals between injections.
   \item \progref{sddspvalogger} --- Logs scalar and waveform process variables
         using a per-PV CA or PVA provider, with conditional, rotating, and
         glitch-capture modes.
@@ -236,6 +237,7 @@ than one file on the same pipe.
 \input{sddswput.tex}
 \input{squishPVs.tex}
 \input{standardize.tex}
+\input{sumSignalLifetime.tex}
 \input{toggle.tex}
 \input{sddspcas.tex}
 \input{sddsSoftIOC.tex}

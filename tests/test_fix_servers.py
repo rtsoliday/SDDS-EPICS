@@ -49,7 +49,7 @@ def test_logdaemon_appends_to_existing_legacy_log_without_reading_rows(tmp_path:
   port = _unused_logdaemon_port()
   service = f"pytest-fix-{os.getpid()}"
   environment = os.environ.copy()
-  environment.update({"LOG_PORT": str(port), "LOG_SERVER_ID": service})
+  environment.update({"LOG_HOST": "127.0.0.1", "LOG_PORT": str(port), "LOG_SERVER_ID": service})
   before = _process_ids_for_executable(daemon)
   processes: set[int] = set()
   errors = tmp_path / "logDaemon.stderr"

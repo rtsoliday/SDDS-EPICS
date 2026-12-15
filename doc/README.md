@@ -36,10 +36,9 @@ by the makefile with:
 make check-deps
 ```
 
-Some ImageMagick installations disable EPS input in their security policy. If
-the `convert rc.eps rc.png` step is rejected, enable EPS conversion according
-to the local ImageMagick policy or retain the checked-in `rc.png` generated
-from `rc.eps`.
+The Run Control build requires an ImageMagick installation that supports
+reading EPS. It writes the converted diagram to `APSRunControl/rc.png`,
+leaving the checked-in `rc.png` unchanged.
 
 ## Building
 
@@ -56,6 +55,10 @@ The following outputs are generated:
 | EPICS Toolkit | `EPICStoolkit.ps` | `EPICStoolkit.pdf` | `EPICStoolkit/` |
 | APS Run Control | `APSRunControl.ps` | `APSRunControl.pdf` | `APSRunControl/` |
 | APS Log Daemon | `APSlogDaemon.ps` | `APSlogDaemon.pdf` | `APSlogDaemon/` |
+
+Run `make` after editing a chapter to refresh its manual. Distribute the
+entire HTML directory for each manual so that its navigation, stylesheet
+and diagrams remain together.
 
 Remove all generated manual files with:
 

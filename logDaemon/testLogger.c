@@ -55,7 +55,8 @@ int main(int argc, char *argv[]) {
   char *tagStringp;
   char tagString[MAX_MESSAGE_SIZE + 256];
   char *tagArray[10];
-  char *serviceId = NULL;
+  /* Exercise tag registration even with a directly configured LOG_HOST. */
+  char *serviceId = DEF_LOGSERVER_ID;
   char *sourceIdp;
   char sourceId[MAX_MESSAGE_SIZE + 256];
 

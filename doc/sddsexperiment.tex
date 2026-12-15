@@ -124,6 +124,8 @@ The only variables that don't have default values in general are string variable
 &variable
         STRING control_name = NULL
         STRING column_name = NULL
+        long is_knob = 0
+        STRING knob_file_name = NULL
         STRING symbol = NULL
         STRING units = "unknown"
         double initial_value = 0
@@ -145,7 +147,15 @@ The only variables that don't have default values in general are string variable
 &end
 \end{verbatim}
     \item {\verb+control_name+} --- Required. Process variable name to vary.
-    \item {\verb+column_name+} --- Required. Column name for the variable data recorded in the output file.
+    \item {\verb+column_name+} --- Output column for the variable or knob setting. Defaults to \verb+control_name+.
+    \item {\verb+is_knob+} --- Set to 1 to vary a group of PVs with one setting. The
+      \verb+control_name+ selects the knob. Its output column may have a different name.
+    \item {\verb+knob_file_name+} --- SDDS file with one page per knob. The string parameter
+      \verb+ControlName+ identifies the knob. The \verb+ControlName+ and \verb+Weight+
+      columns specify each member PV and its weight. The initial ramp and later steps
+      add the knob setting times the weight and optional \verb+Gain+ parameter (default 1)
+      to each member's original value. Optional \verb+LowerLimit+ and \verb+UpperLimit+
+      columns bound the result. Use \verb+ReadbackName+ for member readbacks.
     \item {\verb+symbol+} --- Optional. Symbol field for the above column definition of the variable data.
     \item {\verb+units+} --- Optional. Units field for the above column definition of the variable data.
     \item {\verb+initial_value+} --- Required. The initial value of the process variable in the variation.
@@ -533,7 +543,9 @@ In addition, some time columns and parameters are defined:
 \begin{itemize}
   \item {\verb+-echoinput+} --- echos input file to stdout.
   \item {\verb+-dryrun+} --- the ``variable'' process variables are left untouched during the execution. The ``measurement''
-                process variables are still read. The pauses are still in effect. System calls are not made.
+                process variables are still read. Pauses remain in effect. The program skips
+                \verb+exec_command+, \verb+system_call+, and the pre- and post-experiment commands.
+                Interrupting a dry run leaves independently changed PVs untouched.
   \item {\verb+-summarize+} --- gives a summary of the experiment before executing it.
   \item {\verb+-verbose[=very]+} --- prints out information during the execution such as notification of
                 setting and reading process variables. The option \verb+very+ prints out the average measurement values.

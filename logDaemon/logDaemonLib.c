@@ -181,7 +181,7 @@ int logOpen(LOGHANDLE *handle, char *serviceId, char *sourceId,
   int log_port = DEF_LOGPORT;
   char log_service_id[STDBUF];
   char log_host[STDBUF];
-  int bcastsockfd;
+  int registrationSocket;
   BSDATA o_info, i_info;
   char omsg[MAX_MESSAGE_SIZE];
   char imsg[STDBUF];
@@ -216,37 +216,25 @@ int logOpen(LOGHANDLE *handle, char *serviceId, char *sourceId,
     strcpy(handle->sourceId, sourceId);
   }
   Debug("sourceId is %s\n", handle->sourceId);
-  written = snprintf(omsg, sizeof(omsg), "*%s%s%s",
-                     log_service_id, FIELD_DELIMITER, handle->sourceId);
-  if (written < 0 || (size_t)written >= sizeof(omsg))
-    return (LOG_TOOBIG);
 
-  /* Get environment variables if present, otherwise broadcast for server */
-  if ((logger_host = (char *)getenv(LOGGER_HOST)) != (char *)NULL) {
-    if ((logger_port = (char *)getenv(LOGGER_PORT)) != (char *)NULL) {
-      if (!parsePort(logger_port, &log_port))
-        return (LOG_INVALID);
-      Debug("log server port found from env var: %d\n", log_port);
-    }
+  logger_port = getenv(LOGGER_PORT);
+  if (logger_port && !parsePort(logger_port, &log_port))
+    return (LOG_INVALID);
+  logger_host = getenv(LOGGER_HOST);
+  if (logger_host) {
     if (strlen(logger_host) >= sizeof(log_host))
       return (LOG_TOOBIG);
     strcpy(log_host, logger_host);
-    Debug("log server host found from env var: %s\n", log_host);
+  }
 
-  } else {
-    if ((logger_port = (char *)getenv(LOGGER_PORT)) != (char *)NULL) {
-      if (!parsePort(logger_port, &log_port))
-        return (LOG_INVALID);
-      Debug("log server bcast port found from env var: %d\n", log_port);
-    }
-
-    /*
-     * Add tag list to outgoing broadcast packet.  Do not modify the
-     * caller supplied string since it may be read-only.  Instead copy
-     * it to our output buffer while converting spaces to '~'.
-     */
-    strcat(omsg, FIELD_DELIMITER);
-    i = strlen(omsg);
+  /* A named service requires registration even when its host is known.
+     Preserve host-only mode for clients with preconfigured source tags. */
+  if (!logger_host || serviceId) {
+    written = snprintf(omsg, sizeof(omsg), "*%s%s%s%s",
+                       log_service_id, FIELD_DELIMITER, handle->sourceId, FIELD_DELIMITER);
+    if (written < 0 || (size_t)written >= sizeof(omsg))
+      return (LOG_TOOBIG);
+    i = written;
     while (*tagList) {
       if (i >= MAX_MESSAGE_SIZE - 1)
         return (LOG_TOOBIG);
@@ -255,25 +243,24 @@ int logOpen(LOGHANDLE *handle, char *serviceId, char *sourceId,
     }
     omsg[i] = '\0';
 
-    Debug("broadcasting for log server, port: %d\n", log_port);
-    Debug("broadcast msg: %s\n", omsg);
-    if ((bcastsockfd = BSipBroadcastOpen(&o_info, log_port)) == -1)
+    if (logger_host) {
+      if (BSsetAddressPort(&o_info, log_host, log_port) == -1)
+        return (LOG_ERROR);
+      registrationSocket = BSopenListenerUDP(0);
+    } else {
+      registrationSocket = BSipBroadcastOpen(&o_info, log_port);
+    }
+    if (registrationSocket == -1)
       return (LOG_ERROR);
-
-    i = BSbroadcastTrans(bcastsockfd, 3, &o_info, &i_info, omsg,
-                         strlen(omsg), &imsg, STDBUF);
-    close(bcastsockfd);
+    i = BSbroadcastTrans(registrationSocket, 3, &o_info, &i_info, omsg,
+                         strlen(omsg), imsg, STDBUF);
+    close(registrationSocket);
     if (i != (int)strlen(DEF_BCAST_ACK))
       return (LOG_ERROR);
-
-    if (!strncmp(imsg, DEF_BCAST_ACK, strlen(DEF_BCAST_ACK))) {
-      int log_port1;
-      BSgetAddressPort(&i_info, log_host, &log_port1);
-      log_port = log_port1;
-    } else
+    if (strncmp(imsg, DEF_BCAST_ACK, strlen(DEF_BCAST_ACK)))
       return (LOG_INVALID);
-    Debug("log server found by broadcast, port: %d\n", log_port);
-    Debug("log server found by broadcast, host: %s\n", log_host);
+    if (!logger_host)
+      BSgetAddressPort(&i_info, log_host, &log_port);
   }
 
   if ((handle->sockfd = BSopenListenerUDP(0)) == -1)

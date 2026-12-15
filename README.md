@@ -9,6 +9,25 @@ support, a distributed log daemon, and SDDS-configured PV servers.
 The software is maintained by Accelerator Operations and Physics at the
 Advanced Photon Source.
 
+## Unreleased changes
+
+- [`sumSignalLifetime`](doc/sumSignalLifetime.tex) fits beam lifetime from
+  BPM sum signals between injections. Each contributing BPM needs a valid
+  reading and at least one fresh sample in the fit since the previous check.
+  When too few BPMs qualify, the program skips the log row and PV write.
+  Check the timestamp of the last value. With `-localTimeStamps`, every
+  valid poll counts as a new sample.
+- [`sddsexperiment`](doc/sddsexperiment.tex) now leaves variable PVs alone
+  on dry-run interruption and suppresses configured commands in dry runs.
+  Knob settings are saved under the requested `column_name`. The separate
+  `sddsvexperiment` command retains its documented system-call behavior.
+- [`sddslogonchange`](doc/sddslogonchange.tex) saves pending events on an
+  inhibit stop, including events collected during the initial wait.
+- With `LOG_HOST` and an explicit service ID, the [logging client](doc/APSlogDaemon.tex)
+  registers the source and tags directly with the named service. The ID
+  must match the daemon. With just `LOG_HOST`, clients continue to use
+  previously registered sources.
+
 ## Repository layout
 
 - `SDDSepics/` — SDDS-based EPICS applications, including monitors, loggers,
@@ -84,6 +103,12 @@ Use a suitable job count for the machine. A parallel build is supported. The
 top-level build processes SDDS dependencies first, then builds `oagca`,
 `rampload`, `runcontrol`, `logDaemon`, and `SDDSepics`.
 
+Git and SVN checkouts supply revision information for the usage banners.
+Git archives use the abbreviated commit ID when exported with the repository
+attributes. For a source copy without metadata, supply the revision on the
+first build, for example `make -j4 SVN_VERSION=GIT_d286b95` for that commit.
+An unidentified source copy reports `unknown`.
+
 To remove intermediate object directories while retaining installed products:
 
 ```sh
@@ -106,8 +131,9 @@ python3 -m pip install pytest
 make test
 ```
 
-`make test` builds the repository, the SDDS helper programs used by the tests,
-and test-only program targets before running the suite. These include the legacy
+`make test` runs `make test-binaries` before pytest. This builds the repository,
+the sibling SDDS libraries required by the helpers, and `sdds2stream`,
+`sddsquery`, and `sddscast`. The test-only programs include the legacy
 readers `sddswgetdata`, `sddstransferFFtoWaveform`,
 `sddstransferscalartowaveform`, `getinjectiontrajectory`, `makeboosterbump`,
 `sddsSubtractDispersionOrbit`, `srinitbpmvector`, `srinitcorrvector`, and

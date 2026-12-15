@@ -1,0 +1,96 @@
+\begin{sddsprog}{sumSignalLifetime}
+\item \textbf{description:}
+  Estimates beam lifetime between injections from the sum signals of beam
+  position monitors (BPMs). The program fits each signal against time,
+  divides the negative mean signal by the fitted slope, and reports the
+  median lifetime across usable BPMs. A change in the trigger count ends
+  the current window. If the next injection is late, periodic fits can
+  reuse earlier samples from the same window.
+
+  Each contributing BPM must have a valid current reading and at least one
+  usable sample since the previous update check. Repeated IOC timestamps
+  and readings with INVALID severity do not provide new data. If too few
+  BPMs qualify, the program skips the log row, diagnostic page and lifetime
+  PV write. The previous PV value can remain visible. Check its timestamp
+  before treating it as a current result.
+\item \textbf{examples:}
+  To log estimates in minutes from a simulated IOC and save fit diagnostics,
+  use a file listing the BPMs and the trigger and period aliases.
+\begin{verbatim}
+sumSignalLifetime bpms.sdds lifetime.sdds -triggerPV=Trigger \
+  -periodPV=Period -units=min -diagnosticFile=fits.sdds -verbose
+\end{verbatim}
+\item \textbf{synopsis:}
+\begin{verbatim}
+usage: sumSignalLifetime <inputFile> [<outputFile>]
+  -triggerPV=<name> -periodPV=<name> [-lifetimePV=<name>]
+  [-sampleInterval=<seconds>] [-holdoff=<seconds>] [-guard=<seconds>]
+  [-minimumSamples=<number>] [-minimumBPMs=<number>] [-minimumSum=<value>]
+  [-maximumFitInterval=<seconds>] [-lateFraction=<value>] [-units={s|min|h}]
+  [-stepThreshold=<fraction>] [-stepBinWidth=<seconds>] [-extraPVs=<filename>]
+  [-sumSuffix=<string>] [-diagnosticFile=<filename>] [-localTimeStamps]
+  [-pendIOTime=<seconds>] [-erase] [-verbose]
+  [-runControlPV=string=<string>[,pingTimeout=<seconds>]]
+  [-runControlDescription=string=<string>]
+\end{verbatim}
+\item \textbf{switches:}
+  \begin{itemize}
+  \item \verb|-triggerPV| and \verb|-periodPV| select the injection counter and
+    requested period in seconds. Supply a PV name or its input file alias.
+  \item \verb|-lifetimePV| writes the median to the named PV on each successful
+    update. Omit this option to avoid writing a lifetime PV.
+  \item \verb|-units| selects seconds (\verb|s|), minutes (\verb|min|) or
+    hours (\verb|h|, the default) for the lifetime in files and the PV.
+  \item \verb|-sampleInterval| sets the polling interval (default 0.1 s).
+    \verb|-holdoff| excludes 1 s after injection and \verb|-guard| excludes
+    0.1 s before injection by default.
+  \item \verb|-minimumSamples| requires at least 10 samples per fit by default.
+    \verb|-minimumSum| requires a mean above the specified value (default 0).
+    \verb|-minimumBPMs| requires at least three qualifying fits by default.
+  \item \verb|-maximumFitInterval| limits the window to 300 s by default.
+    \verb|-lateFraction| sets the extra fraction of one period to wait after
+    the previous check before attempting a periodic update (default 0.25).
+  \item \verb|-stepThreshold| sets the minimum fractional step in the median
+    normalized signal (default $7\times10^{-5}$, zero disables detection).
+    A step must also reach five standard deviations in significance. The
+    fit uses a common slope with a separate intercept for each segment.
+    \verb|-stepBinWidth| sets the bin width (default 0.5 s). The fit omits
+    samples within one bin width of each detected step.
+
+    A short window can miss a large step. If the median absolute deviation
+    of successive differences is zero, the program estimates noise from
+    the uncorrected fit. With fewer than 27 populated bins this estimate
+    cannot give five-sigma significance. A missed step can even reverse
+    the fitted slope. Inspect \verb|Steps|, \verb|RejectedStep| and
+    \verb|RejectedStepSignificance| when interpreting such results.
+  \item \verb|-sumSuffix| selects BPMs by the ending of their control names
+    (default \verb|SumM|).
+  \item \verb|-extraPVs| names an additional input file of PVs to sample
+    once per update. This option requires an output file.
+  \item \verb|-diagnosticFile| saves one page per successful update.
+    \verb|-erase| allows existing output and diagnostic files to be overwritten.
+  \item \verb|-localTimeStamps| uses the local clock for samples and injections.
+    Each valid poll then counts as new even if the IOC timestamp is unchanged.
+  \item \verb|-pendIOTime| sets the Channel Access timeout (default 10 s).
+    \verb|-verbose| prints fit details and explains skipped updates.
+  \item \verb|-runControlPV| supplies a run control PV and optional ping
+    timeout. \verb|-runControlDescription| supplies the description.
+  \end{itemize}
+\item \textbf{files:}
+  The input SDDS file requires \verb|ControlName|. Optional columns are
+  \verb|ReadbackName|, \verb|ReadbackUnits| and \verb|ScaleFactor|.
+  Trigger and period rows are excluded from signal statistics. For remaining
+  non-BPM rows, the log appends \verb|Mean|, \verb|StDev|, \verb|Min| and
+  \verb|Max| to each readback name. Extra PVs use the same input format
+  and contribute one column each.
+
+  The optional log gives \verb|Lifetime|, its quartiles, \verb|BPMsUsed|,
+  \verb|SamplesPerBPM|, \verb|FitInterval| and statistics of the BPM means.
+  \verb|Injection| is 1 for a trigger and 0 for a periodic update.
+  Match \verb|Step| with the diagnostic page to find \verb|FitStartTime|,
+  \verb|FitEndTime| and the largest rejected step candidate. Diagnostic
+  columns give bin time, time offset, \verb|CommonMode|, \verb|CommonModeFit|,
+  \verb|Residual|, \verb|Samples| and \verb|Segment|.
+\item \textbf{see also:} \progref{sddsmonitor}
+\item \textbf{author:} Michael Borland, ANL/APS.
+\end{sddsprog}

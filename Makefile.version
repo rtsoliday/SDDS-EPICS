@@ -1,0 +1,17 @@
+# Included by the two components that display a source revision.
+# git archive expands the format marker. An unexpanded marker cannot
+# match the GIT_ prefix. Packagers may also supply SVN_VERSION explicitly.
+ifndef SVN_VERSION
+  ARCHIVE_VERSION := $(filter GIT_%,$Format:GIT_%h$)
+  ifneq ($(wildcard ../.svn),)
+    SVN_VERSION := $(shell svnversion .)
+  else ifneq ($(wildcard ../.git),)
+    GIT_COUNT := $(shell git rev-list --count HEAD)
+    SVN_VERSION := $(if $(GIT_COUNT),GIT_$(GIT_COUNT))
+  else
+    SVN_VERSION := $(ARCHIVE_VERSION)
+  endif
+  ifeq ($(strip $(SVN_VERSION)),)
+    SVN_VERSION := unknown
+  endif
+endif

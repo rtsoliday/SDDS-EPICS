@@ -421,7 +421,7 @@ int main(int argc, char **argv) {
       globalRampSteps = ExecuteSpec.ramp_steps;
       globalFlags = do_experiment_flags;
       /* run pre_experiment script if any */
-      if (ExecuteSpec.pre_experiment && strlen(ExecuteSpec.pre_experiment)) {
+      if (!(do_experiment_flags & FL_DRY_RUN) && ExecuteSpec.pre_experiment && strlen(ExecuteSpec.pre_experiment)) {
         if (do_experiment_flags & FL_VERBOSE)
           fprintf(stdout, "run pre-experiment script: %s \n", ExecuteSpec.pre_experiment);
         system(ExecuteSpec.pre_experiment);
@@ -432,7 +432,7 @@ int main(int argc, char **argv) {
       do_experiment(&ExecuteSpec, VariableData, Variables, Measurement, Measurements,
                     SystemCallData, SystemCalls, inputfile, comment, do_experiment_flags, pendIOtime, scalarFile);
       /*run post_experiment script if any */
-      if (ExecuteSpec.post_experiment && strlen(ExecuteSpec.post_experiment)) {
+      if (!(do_experiment_flags & FL_DRY_RUN) && ExecuteSpec.post_experiment && strlen(ExecuteSpec.post_experiment)) {
         if (do_experiment_flags & FL_VERBOSE)
           fprintf(stdout, "run post-experiment script: %s \n", ExecuteSpec.post_experiment);
         system(ExecuteSpec.post_experiment);
@@ -497,7 +497,8 @@ int main(int argc, char **argv) {
         print_namelist(stdout, &exec_command);
         fflush(stdout);
       }
-      system(ExecCommandSpec.command);
+      if (!(do_experiment_flags & FL_DRY_RUN))
+        system(ExecCommandSpec.command);
       break;
     default:
       fprintf(stderr, "error: namelist %s is unknown\n", namelist_text.group_name);
@@ -1004,7 +1005,7 @@ void do_experiment(EXECUTESPEC *Execute, VARIABLE_DATA *VariableData, long Varia
 
   for (i = 0; i < Variables; i++) {
     if (VariableData[i].VariableSpec.is_knob) {
-      if (SDDS_DefineColumn(&SDDS_table, VariableData[i].VariableSpec.control_name,
+      if (SDDS_DefineColumn(&SDDS_table, VariableData[i].VariableSpec.column_name,
 			    "Knob", NULL,
 			    NULL, NULL, SDDS_DOUBLE, 0) < 0) {
 	SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
@@ -2008,7 +2009,8 @@ void take_measurements(MEASUREMENT_DATA *Measurement, long Measurements, double 
                 SystemCallData[j].SystemCallSpec.command);
         fflush(FPINFO);
       }
-      system(SystemCallData[j].SystemCallSpec.command);
+      if (!(flags & FL_DRY_RUN))
+        system(SystemCallData[j].SystemCallSpec.command);
       if (SystemCallData[j].SystemCallSpec.post_command_pause)
         oag_ca_pend_event(SystemCallData[j].SystemCallSpec.post_command_pause, &sigint);
     }
@@ -2245,8 +2247,9 @@ void rc_interrupt_handler(void) {
       SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
   }
   if (ca) {
-    if (counter_global && counters_global)
-      reset_initial_variable_values(counter_global, counters_global, FL_VERYVERBOSE, 10.0);
+    /* Exit during a dry run must not undo another client's changes. */
+    if (counter_global && counters_global && !(globalFlags & FL_DRY_RUN))
+      reset_initial_variable_values(counter_global, counters_global, FL_VERYVERBOSE | globalFlags, 10.0);
     ca_task_exit();
   }
 }

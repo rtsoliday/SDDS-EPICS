@@ -60,6 +60,7 @@ SDDS_EPICS_PROGRAMS = {
   "sddswput",
   "squishPVs",
   "standardize",
+  "sumSignalLifetime",
   "toggle",
 }
 OAGCA_PROGRAMS = {"cavget", "cavput", "cawait"}

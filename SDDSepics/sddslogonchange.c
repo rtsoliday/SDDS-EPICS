@@ -921,7 +921,7 @@ int main(int argc, char **argv) {
     if (inhibit && QueryInhibitDataCollection(InhibitPV, &inhibitID, InhibitPendIOTime, 0)) {
       if (verbose)
         fprintf(stderr, "Inhibit PV %s is non zero. Exiting\n", InhibitPV.name);
-      return (0);
+      break; /* The initial wait may already have collected events. */
     }
     if ((verbose) && (enforceTimeLimit))
       fprintf(stderr, "%ld total events with %.2f seconds left to run\n", logfileRow, timeLeft);
@@ -975,7 +975,8 @@ int main(int argc, char **argv) {
   if (verbose)
     fprintf(stderr, "%ld total events\n", logfileRow);
 
-  finishLogFile();
+  if (!finishLogFile())
+    return (1);
   return (sigint ? 1 : 0);
 }
 
