@@ -18,7 +18,7 @@ PROD = MV20image2sdds sddssnapshot sddscontrollaw sddscaramp sddsgencontrolbits 
        sddsalarmlog toggle sddslogger sddsfeedforward sdds2dfeedforward sddsglitchlogger sddsoptimize \
        sddspvtest sddslogonchange  sddswput sddsbcontrol sddscasr sddsimagemonitor makesrbump \
        sddsexperiment sddsvexperiment sddspvalogger sddswget sddspvasaverestore sddspermissive \
-       sddspvaglitchlogger sddscainfo sddspvacontrollaw sumSignalLifetime
+       sddspvaglitchlogger sddscainfo sddspvacontrollaw sumSignalLifetime sddsApplyDispersionOffset
 
 # sddsSoftIOC (Soft IOC wrapper compatible with sddspcas input files)
 PROD += sddsSoftIOC
@@ -76,7 +76,7 @@ sddscainfo_SRC = sddscainfo.cc pvaSDDS.cc
 sddspermissive_SRC = sddspermissive.cc pvaSDDS.cc
 sddspvacontrollaw_SRC = sddspvacontrollaw.cc pvaSDDS.cc
 sumSignalLifetime_SRC = sumSignalLifetime.c SDDSepics.c
-
+sddsApplyDispersionOffset_SRC = sddsApplyDispersionOffset.c SDDSepics.c
 sddsSoftIOC_SRC = sddsSoftIOC.cc
 
 include ../Makefile.version
