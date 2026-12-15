@@ -53,6 +53,8 @@
  * M. Borland, R. Soliday
  */
 
+#include <climits>
+#include <cmath>
 #include <complex>
 #include <iostream>
 #include <cstdlib>
@@ -133,7 +135,8 @@ static char *USAGE = (char *)"cavput [-list=<string>[=<value>][,<string>[=<value
 -deltaMode      specifies that values are deltas from present values in\n\
                 PVs.\n\
 -numerical      forces conversion of the value to a number and sending as\n\
-                a number.  Default for -deltaMode.\n\
+                a number.  Default for -deltaMode.  For an enumerated PV, the\n\
+                number is that of the state, even if it is also a state label.\n\
 -charArray      Use when passing a string to a char array PV.\n\
 -ramp           ramp to the value by given steps (default is 1) with given pause \n\
 		(default is 0.1 seconds) between steps. \n\
@@ -168,7 +171,7 @@ static void trimString(std::string &value) {
   value = value.substr(first, last - first + 1);
 }
 
-long PrepPVAPutValues(PVA_OVERALL *pva, PV_VALUE *PVvalue, short charArray);
+long PrepPVAPutValues(PVA_OVERALL *pva, PV_VALUE *PVvalue, short charArray, short numerical);
 #endif
 
 #ifdef _WIN32
@@ -493,7 +496,7 @@ int main(int argc, char **argv) {
         }
       }
       //Extract PV values given on the commandline and place them in the pva data structure
-      if (PrepPVAPutValues(&pva, PVvalue, charArray)) {
+      if (PrepPVAPutValues(&pva, PVvalue, charArray, numerical)) {
         return (EXIT_FAILURE);
       }
 
@@ -834,7 +837,7 @@ void oag_ca_exception_handler(struct exception_handler_args args) {
 }
 
 #if (EPICS_VERSION > 3)
-long PrepPVAPutValues(PVA_OVERALL *pva, PV_VALUE *PVvalue, short charArray) {
+long PrepPVAPutValues(PVA_OVERALL *pva, PV_VALUE *PVvalue, short charArray, short numerical) {
   long j;
   for (j = 0; j < pva->numPVs; j++) {
     if (pva->isConnected[j]) {
@@ -885,7 +888,11 @@ long PrepPVAPutValues(PVA_OVERALL *pva, PV_VALUE *PVvalue, short charArray) {
       }
       case epics::pvData::structure: {
         if (pva->pvaData[j].pvEnumeratedStructure) {
-          if (PrepPut(pva, j, trim_spaces(PVvalue[j].value)))
+          char *value = trim_spaces(PVvalue[j].value), *end;
+          double state = strtod(value, &end);
+          /* The text of a state number may also be the label of a different state. */
+          bool isState = numerical && end != value && *end == '\0' && state >= 0 && state <= USHRT_MAX && state == floor(state);
+          if (isState ? PrepPut(pva, j, state) : PrepPut(pva, j, value))
             return (1);
         } else {
           std::cerr << "error (cavput): unexpected structure type " << std::endl;

@@ -56,6 +56,12 @@ the per-PV or one-file layout. Its dictionary labels are restored as Channel
 Access strings; dictionary codes are not interpreted as EPICS state indices.
 Labels must fit in the Channel Access string limit of 39 bytes. Plain string
 waveform elements longer than 39 bytes are truncated.
+Rows whose CAError is \verb+y+, or whose ValueString is \verb+_NoConnection_+ or
+\verb+_NoValueAvailable_+, hold no value for their PV. They are reported and skipped.
+Numbers may be written with a decimal point or an exponent, also for integer PVs.
+An integer given for an enumerated PV is a state number if the NumericalEnums parameter
+of the file is nonzero or if {\tt -numerical} is given. Otherwise it is first compared
+with the state labels.
 Unsigned and 64-bit integer waveform files are sent as \verb+double+. A waveform
 with an element that cannot be sent exactly, or that is outside the range of the
 PV's type, is reported and not restored.
@@ -71,8 +77,11 @@ three more columns are created if they do not exist in the input file and their 
     \item {ValueString}: the values of the PVs given in the input file.
     \item {IndirectName}: its value  is - for scalar PV or PVname for waveform PV.
     \item {CAError}: its value is y if error occurred during channel access for
-corresponding PV or n if no error occurs.
+corresponding PV or n if no error occurs. ValueString is then \verb+_NoConnection_+ if the PV was
+not connected, or \verb+_NoValueAvailable_+ if it gave no reply within {\tt -pendIOTime}. The
+waveform of such a PV is not saved. Its own file from an earlier save is not changed.
   \end{itemize}
+With {\tt -numerical}, the parameter NumericalEnums is added and set to 1.
 \end{itemize}
 
 \item \textbf{switches:}
@@ -84,11 +93,16 @@ corresponding PV or n if no error occurs.
   \item {\tt semaphore} --- specify the flag file for indicating CA connection completion;
         the current output file name is written to the semaphore file.
   \item {\tt daemon} --- run in daemon mode, staying in the background until a terminating signal is received.
+        A save daemon continues if an IOC disconnects or hangs, and reads its PVs again when they
+        are back. A restore daemon reads the input file and its waveform files again for every restore.
   \item {\tt dailyFiles} --- append the current date to the output file name.
   \item {\tt save} --- read the values of PVs given in the input file and write to the output file.
   \item {\tt restore[=verify]} --- set the values of process variables given in the input file.
         -save and -restore cannot be given at the same time.
-  \item {\tt add} --- with -restore, set PVs to current value plus provided value.
+  \item {\tt add} --- with -restore, set PVs to current value plus provided value. If the current value of a
+        connected PV cannot be read, nothing is written and the program exits with an error, or waits for the next
+        restore with {\tt -daemon}. String and waveform PVs, and enumerated PVs without {\tt -numerical}, are reported
+        and not changed.
   \item {\tt dryRun} --- with -restore, show PV values that would be set without changing them.
   \item {\tt logFile} --- file for logging the printout information.
   \item {\tt pidFile} --- file to which the PID is written.
@@ -102,8 +116,10 @@ corresponding PV or n if no error occurs.
   \item {\tt runControlPV=string=<string>|parameter=<string>[,pingTimeout=<value>,pingInterval=<value>]} --- specifies the run control PV record.
   \item {\tt runControlDescription} --- specifies a string parameter whose value is a run control PV description record.
   \item {\tt numerical} --- return a numerical string value rather than a string for enumerated types.
+        With -restore, integers given for enumerated PVs are state numbers even if the file does not say so in NumericalEnums.
   \item {\tt waveform=rootname=<string>[,extension=<string>][,directory=<string>][,onefile] \newline
       [,saveWaveformFile][,fullname]} --- provide the waveform rootname and directory for the restore option. By default, the directory is pwd and the rootname is the SnapshotFilename parameter in the input file.
+        With {\tt onefile}, the Waveform column has a type that holds the values of all waveforms: string if any of them is a string.
   \item {\tt verbose} --- print out messages.
 \end{itemize}
 

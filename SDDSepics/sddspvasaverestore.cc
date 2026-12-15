@@ -137,6 +137,7 @@ typedef struct
   short *valid;   /*indicates if the PV is still valid, if not, do nothing about it */
   double pendIOTime;
   short verbose, pvasave, pvarestore, numerical, verify, strict;
+  short numericalEnums; /* restore only: integers given for enum PVs are state numbers */
   FILE *logFp;                          /*file pointer for logfile to log the print out information*/
   char *logFile;                        /*logfile to log the print out information*/
   char *triggerPV, *triggerPV_provider; /*monitor pv to turn on/off sddspvasaverestore */
@@ -200,7 +201,7 @@ long WriteVectorFile(char *waveformPV, char *filename, void *waveformData, long 
                      long waveformDataType, char *TimeStamp, double RunStartTime);
 long WriteOneVectorFile(CONTROL_NAME *control_name, char *outputFile, char *TimeStamp, double RunStartTime);
 long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva);
-long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_TABLE *inTable);
+long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_TABLE *inTable, short numerical);
 void GetUserInformation(CONTROL_NAME *control_name);
 long SDDS_UnsetDupicateRows(SDDS_TABLE *inSet);
 void connection_callback(struct connection_handler_args event);
@@ -291,7 +292,9 @@ char *USAGE3 = (char *)"-pipe          input/output data to the pipe.\n\
                specifies a string parameter whose value is a runControl PV description \n\
                record.\n\
 -numerical     return a numerical string value rather than a string for enumerated\n\
-               types.\n\
+               types. The output file records this in the NumericalEnums parameter, so that\n\
+               a restore sets the state with that number. With -restore, integers given\n\
+               for enumerated types are state numbers even without that parameter.\n\
 -strict        require PV readings to match the ExpectNumeric metadata.\n\
 -waveform      provide the waveform rootname and directory for waveform PV's restore and save. \n\
                By default, the directory is pwd, \n\
@@ -746,7 +749,7 @@ void InitializeData(CONTROL_NAME *control_name) {
       SDDS_Bomb((char *)"Memory allocation error for control_name!");
   }
   control_name->doubleValue = NULL;
-  control_name->numerical = 0;
+  control_name->numerical = control_name->numericalEnums = 0;
   control_name->strict = 0;
   control_name->waveformRootname = NULL;
   control_name->waveformExtension = NULL;
@@ -893,6 +896,8 @@ long UpdateDataInfo(CONTROL_NAME *control_name, PVA_OVERALL *pva, long variables
     }
     free(existed);
   }
+  if (control_name->pvarestore)
+    control_name->hasWaveform = 0;
   for (i = 0; i < control_name->variables; i++) {
     if (control_name->valid[i]) {
       if (control_name->pvarestore) {
@@ -978,6 +983,28 @@ char *getWaveformFileName(CONTROL_NAME *control_name, char *outputFile, char *wa
   return filename;
 }
 
+/**
+ * @brief Reads the first page of the input file, without the rows that are not to be used.
+ *
+ * Duplicates are removed for -unique, and PVs that were not read when a snapshot was
+ * saved are removed for a restore.  The rows are deleted, not only flagged, because
+ * SDDS_CopyPage() keeps the number of rows of its input.
+ *
+ * @return 1 on success, 0 if the file has no page.
+ */
+static long ReadInputPage(CONTROL_NAME *control_name, SDDS_DATASET *inSet) {
+  if (0 >= SDDS_ReadPage(inSet)) {
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    return 0;
+  }
+  if (control_name->pvarestore && !DeleteUnsavedRows(inSet, control_name->logFp))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (control_name->unique && SDDS_CountRowsOfInterest(inSet) > 0 &&
+      (!SDDS_UnsetDupicateRows(inSet) || !SDDS_DeleteUnsetRows(inSet)))
+    SDDS_Bomb((char *)"Error in unsetting duplicate rows of the input file");
+  return 1;
+}
+
 long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, PVA_OVERALL *pva, char *inputFile, char *outputFile, SDDS_DATASET *outTable, long firstTime) {
   char **ControlName, **IndirectName;
   char **ValueString;
@@ -1016,7 +1043,8 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, PVA_OVERALL *pva,
     const char *columns[] = {"ValueString", "CAError", "Count", "Lineage", NULL};
     const char *parameters[] = {"TimeStamp", "StartTime", "Time", "LoginID", "EffectiveUID",
                                 "GroupID", "SnapType", "SnapshotDescription", "SnapshotFilename",
-                                "RequestFile", "ElapsedTimeToCAConnect", "ElapsedTimeToSave", "PendIOTime", NULL};
+                                "RequestFile", "ElapsedTimeToCAConnect", "ElapsedTimeToSave", "PendIOTime",
+                                "NumericalEnums", NULL};
     if (!checkNonEnumInputs(&inSet, columns, parameters))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
@@ -1043,14 +1071,22 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, PVA_OVERALL *pva,
   if (valueStringEnum || SDDS_CheckColumn(&inSet, (char *)"ValueString", NULL, SDDS_STRING, NULL) == SDDS_CHECK_OK)
     valuestringExist = 1;
 
-  if (0 >= SDDS_ReadPage(&inSet)) {
-    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (!ReadInputPage(control_name, &inSet))
     return 0;
-  }
-  if (control_name->unique && !SDDS_UnsetDupicateRows(&inSet))
-    SDDS_Bomb((char *)"Error in unsetting duplicate rows of the input file");
   if (!(variables = SDDS_CountRowsOfInterest(&inSet))) {
+    /* A daemon must not use the rows of an earlier input file again. */
+    for (i = 0; i < control_name->variables; i++)
+      control_name->valid[i] = 0;
+    if (!SDDS_Terminate(&inSet))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     return 1;
+  }
+  if (control_name->pvarestore) {
+    double numericalEnums = 0;
+    if (SDDS_CheckParameter(&inSet, (char *)"NumericalEnums", NULL, SDDS_ANY_NUMERIC_TYPE, NULL) == SDDS_CHECK_OKAY &&
+        !SDDS_GetParameterAsDouble(&inSet, (char *)"NumericalEnums", &numericalEnums))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    control_name->numericalEnums = control_name->numerical || numericalEnums != 0;
   }
   if (!(ControlName = (char **)SDDS_GetColumn(&inSet, (char *)"ControlName")))
     SDDS_Bomb((char *)"No data provided in the input file.");
@@ -1104,7 +1140,7 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, PVA_OVERALL *pva,
   if ((control_name->pvasave) && (firstTime)) {
     if (!SDDS_InitializeCopy(outTable, &inSet, outputFile, (char *)"w"))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-    if (!WriteOutputLayout(outTable, &inSet))
+    if (!WriteOutputLayout(outTable, &inSet, control_name->numerical))
       SDDS_Bomb((char *)"Error in writing output layout!");
     if (!SDDS_CopyPage(outTable, &inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -1155,7 +1191,7 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, PVA_OVERALL *pva,
   return 1;
 }
 
-long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable) {
+long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable, short numerical) {
   short indirectExist = 0, valuestringExist = 0, CAErrorExist = 0, description = 0;
   short timestamp = 0, starttime = 0, loginid = 0, effectiveid = 0, groupid = 0, snaptype = 0, timeFlag = 0;
   short request = 0, snapshot = 0, countExist = 0, LineageExist = 0;
@@ -1257,6 +1293,9 @@ long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
 
   if (!pendiotimeExists && SDDS_DefineParameter(outTable, (char *)"PendIOTime", NULL, "seconds", NULL, NULL, SDDS_DOUBLE, NULL) < 0)
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (numerical && SDDS_GetParameterIndex(outTable, (char *)"NumericalEnums") < 0 &&
+      SDDS_DefineParameter(outTable, (char *)"NumericalEnums", NULL, NULL, "Nonzero if ValueString holds state numbers for enum PVs", NULL, SDDS_SHORT, NULL) < 0)
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   if (!SDDS_WriteLayout(outTable))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -1566,7 +1605,7 @@ long GetWaveformValuesFromOneFile(CONTROL_NAME *control_name) {
     exit(1);
   }
   for (i = 0; i < control_name->variables; i++) {
-    if (strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-") != 0) {
+    if (control_name->valid[i] && strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-") != 0) {
       if ((index = match_string(control_name->ControlName[i], waveformPV, waveforms, EXACT_MATCH)) < 0) {
         fprintf(stderr, "waveform pv %s not found in waveform file %s.\n", control_name->ControlName[i], vectorFile);
         exit(1);
@@ -1943,11 +1982,9 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
     }
     if (!SDDS_InitializeCopy(outTable, &inSet, outputFile, (char *)"w"))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-    if (0 >= SDDS_ReadPage(&inSet)) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    if (!ReadInputPage(control_name, &inSet))
       return 0;
-    }
-    if (!WriteOutputLayout(outTable, &inSet))
+    if (!WriteOutputLayout(outTable, &inSet, control_name->numerical))
       SDDS_Bomb((char *)"Error in writing output layout!");
     if (!SDDS_CopyPage(outTable, &inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -1968,6 +2005,11 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
       !SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "RequestFile", inputFile, NULL) ||
       !SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "SnapshotFilename", outputFile, NULL) ||
       !SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "SnapshotDescription", control_name->description, NULL))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  /* An input file that is a snapshot may define this for its own values. */
+  if (SDDS_CheckParameter(outTable, (char *)"NumericalEnums", NULL, SDDS_ANY_NUMERIC_TYPE, NULL) == SDDS_CHECK_OKAY &&
+      !SDDS_SetParametersFromDoubles(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "NumericalEnums",
+                                     control_name->numerical ? 1.0 : 0.0, NULL))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   /*read data*/
   if (daemon) {
@@ -2089,7 +2131,10 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
                                "Lineage", "-", NULL))
           SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
       }
-      if (strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-")) {
+      /* A waveform that was not read has nothing to save: the buffer of its last reading
+       * is freed.  Its file from an earlier save is left alone. */
+      if (control_name->CAError[i] == 'n' &&
+          strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-")) {
         control_name->hasWaveform = 1;
         if (!outputFile && !control_name->waveformRootname) {
           fprintf(stderr, "The output root or the waveform rootname is not provided for saving waveform PV data (sddspvasaverestore).\n");
@@ -2175,7 +2220,11 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
           scalarArrayError[i] = 1;
           continue;
         }
-        if (PrepPut(pva, i, control_name->ValueString[i]) == 1) {
+        /* The text of a state number may also be the label of a different state. */
+        double state = -1;
+        if (control_name->numericalEnums && pva->pvaData[i].pvEnumeratedStructure && IsIntegerText(control_name->ValueString[i]))
+          state = atof(control_name->ValueString[i]);
+        if ((state >= 0 && state <= USHRT_MAX ? PrepPut(pva, i, state) : PrepPut(pva, i, control_name->ValueString[i])) == 1) {
           fprintf(stderr, "ERROR: problem setting PV values\n");
           exit(1);
         }

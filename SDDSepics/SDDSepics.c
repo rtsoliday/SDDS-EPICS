@@ -547,16 +547,16 @@ static long zeroUnreadScalars(char **deviceName, double *value, long n) {
 /**
  * @brief Fills an array with a byte pattern, before ca_array_get() is called for it.
  */
-static void markArrayUnread(void *data, size_t bytes) {
+void MarkArrayUnread(void *data, size_t bytes) {
   size_t i;
   for (i = 0; i < bytes; i++)
     ((unsigned char *)data)[i] = ((const unsigned char *)&unreadScalarBits)[i % sizeof(unreadScalarBits)];
 }
 
 /**
- * @brief Returns nonzero if no reply has replaced the pattern set by markArrayUnread().
+ * @brief Returns nonzero if no reply has replaced the pattern set by MarkArrayUnread().
  */
-static long arrayIsUnread(void *data, size_t bytes) {
+long ArrayIsUnread(void *data, size_t bytes) {
   size_t i;
   for (i = 0; i < bytes; i++)
     if (((unsigned char *)data)[i] != ((const unsigned char *)&unreadScalarBits)[i % sizeof(unreadScalarBits)])
@@ -816,6 +816,69 @@ long DataTypeToCaType(long dataType) {
 }
 
 /**
+ * @brief Deletes the rows of a snapshot that hold no value for their PV.
+ *
+ * The save programs set CAError to 'y' and store a marker such as "_NoConnection_"
+ * for a PV that they could not read.  The marker must not be restored as a value.
+ *
+ * @param inSet Snapshot with its first page read.
+ * @param logFp Log file that also gets the messages, or NULL.
+ * @return 1 on success, 0 on failure with an SDDS error recorded.
+ */
+long DeleteUnsavedRows(SDDS_DATASET *inSet, FILE *logFp) {
+  char **name = NULL, **value = NULL, **error = NULL;
+  int32_t *keep;
+  long i, rows, unsaved = 0;
+
+  if ((rows = SDDS_CountRowsOfInterest(inSet)) <= 0)
+    return 1;
+  if (!(name = SDDS_GetColumnInString(inSet, "ControlName")) ||
+      (SDDS_GetColumnIndex(inSet, "ValueString") >= 0 && !(value = SDDS_GetColumnInString(inSet, "ValueString"))) ||
+      (SDDS_GetColumnIndex(inSet, "CAError") >= 0 && !(error = SDDS_GetColumnInString(inSet, "CAError"))))
+    return 0;
+  keep = (int32_t *)tmalloc(sizeof(*keep) * rows);
+  for (i = 0; i < rows; i++) {
+    keep[i] = !((error && (error[i][0] == 'y' || error[i][0] == 'Y')) ||
+                (value && (strcmp(value[i], "_NoConnection_") == 0 || strcmp(value[i], "_NoValueAvailable_") == 0)));
+    if (!keep[i]) {
+      unsaved++;
+      fprintf(stderr, "Error: the snapshot has no value for %s because it could not be read when it was saved; not restored\n", name[i]);
+      if (logFp)
+        fprintf(logFp, "Error: the snapshot has no value for %s because it could not be read when it was saved; not restored\n", name[i]);
+    }
+  }
+  SDDS_FreeStringArray(name, rows);
+  free(name);
+  if (value) {
+    SDDS_FreeStringArray(value, rows);
+    free(value);
+  }
+  if (error) {
+    SDDS_FreeStringArray(error, rows);
+    free(error);
+  }
+  if (unsaved && (!SDDS_AssertRowFlags(inSet, SDDS_FLAG_ARRAY, keep, (int64_t)rows) || !SDDS_DeleteUnsetRows(inSet))) {
+    free(keep);
+    return 0;
+  }
+  free(keep);
+  return 1;
+}
+
+/**
+ * @brief Returns nonzero if the text is a plain decimal integer, with an optional sign.
+ */
+long IsIntegerText(const char *text) {
+  if (*text == '+' || *text == '-')
+    text++;
+  if (!*text)
+    return 0;
+  while (*text >= '0' && *text <= '9')
+    text++;
+  return *text == 0;
+}
+
+/**
  * @brief Converts an array read with DataTypeToCaType() to its SDDS type, in place.
  *
  * Only the types that Channel Access delivers as double need converting.
@@ -1028,13 +1091,13 @@ long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *o
       continue;
     }
     if (readbackDataType[i] == SDDS_STRING) {
-      markArrayUnread(buffer[numBuffers-1], 40);
+      MarkArrayUnread(buffer[numBuffers-1], 40);
       if (ca_array_get(DBR_STRING, length+(offset?offset[i]:0), cid[i], buffer[numBuffers-1]) != ECA_NORMAL) {
         fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
         exit(1);
       }
     } else {
-      markArrayUnread(waveform[i], bytes);
+      MarkArrayUnread(waveform[i], bytes);
       if (ca_array_get(DataTypeToCaType(readbackDataType[i]), length+(offset?offset[i]:0), cid[i], waveform[i]) != ECA_NORMAL) {
         fprintf(stderr, "error: problem reading %s\n", readbackName[i]);
         exit(1);
@@ -1053,7 +1116,7 @@ long ReadWaveforms(char **readbackName, void **waveform, long length, int32_t *o
     }
     /* A few bytes could match the pattern by chance, so without a timeout only
      * arrays at least as long as the pattern are judged by it. */
-    if ((timedOut || bytes >= sizeof(unreadScalarBits)) && arrayIsUnread(data, bytes)) {
+    if ((timedOut || bytes >= sizeof(unreadScalarBits)) && ArrayIsUnread(data, bytes)) {
       fprintf(stderr, "error: no reply from %s\n", readbackName[i]);
       memset(data, 0, bytes);
       caErrors++;

@@ -241,6 +241,12 @@ long CaTypeToDataType(long caType);
 /* Finding out which values got no reply after ca_pend_io() */
 void MarkScalarUnread(double *value);
 long ScalarIsUnread(double *value);
+void MarkArrayUnread(void *data, size_t bytes);
+long ArrayIsUnread(void *data, size_t bytes);
+
+/* Reading snapshots */
+long DeleteUnsavedRows(SDDS_DATASET *inSet, FILE *logFp);
+long IsIntegerText(const char *text);
 
 long getScalarMonitorDataModified(char ***DeviceName, char ***ReadMessage,
                                   char ***ReadbackName, char ***ReadbackUnits, char ***ReadbackSymbol,

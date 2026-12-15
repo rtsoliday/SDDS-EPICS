@@ -241,7 +241,9 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <alarm.h>
 #if !defined(vxWorks)
@@ -325,6 +327,12 @@ void rc_interrupt_handler(void);
 #define SAVE_WAVEFORM_FILE 0x0002UL
 #define FULL_WAVEFORM_FILENAME 0x0004UL
 
+/* Result of the last attempt to read a PV */
+#define PV_READ 0
+#define PV_NOT_CONNECTED 1
+#define PV_NO_REPLY 2
+#define PV_NOT_REQUESTED 3
+
 typedef struct
 {
   chid channelID;
@@ -335,11 +343,16 @@ typedef struct
   char *bufferCopy;
   char **stringValue;
   void *waveformData;
-  /* Current values of a restored 64-bit integer waveform, which Channel Access
-   * can only read as double. */
-  double *currentData;
+  /* Buffer of MAX_STRING_SIZE bytes for reading a scalar value as string or double.
+   * A reply that comes after ca_pend_io() timed out is still written to the buffer
+   * that was given to ca_get(), so no read buffer is freed while its PV is connected. */
+  void *scalarBuffer;
+  short ready;      /* save only: the type is known and the buffers are allocated */
+  long caType;      /* save only: the type for which they were allocated */
+  short readStatus; /* PV_READ, PV_NOT_CONNECTED, PV_NO_REPLY or PV_NOT_REQUESTED */
+  short skipPut;    /* -add does not apply to the PV, so it is not written */
   /* used with channel access routines to give index via callback: */
-  long usrValue, flag, *count;
+  long usrValue, flag;
 } CHANNEL_INFO;
 
 typedef struct
@@ -355,6 +368,7 @@ typedef struct
   short *valid;   /*indicates if the PV is still valid, if not, do nothing about it */
   double pendIOTime;
   short verbose, casave, carestore, numerical, verify, add;
+  short numericalEnums; /* restore only: integers given for enum PVs are state numbers */
   FILE *logFp;    /*file pointer for logfile to log the print out information*/
   char *logFile;  /*logfile to log the print out information*/
   char *casavePV; /*monitor pv to turn on/off sddscasr */
@@ -370,9 +384,7 @@ typedef struct
   long effective_uid, group_id;
   char *waveformRootname, *waveformExtension; /*rootname for waveform pv file for restoring option, in case it is different from the input file name, default is the SnapshotFilename par in the input file*/
   char *waveformDir;                          /* directory of the waveform file for restoring option, default is [pwd] */
-  double *doubleValue;                        /*for keep the value of enumerical pvs if -numerical option is provided. */
   short waveformRootGiven, oneWaveformFile, hasWaveform, saveWaveformFile, fullname;
-  long waveformDataType;
   double ca_connect_time; /*CA connection time */
 } CONTROL_NAME;
 
@@ -410,8 +422,10 @@ long UpdateDataInfo(CONTROL_NAME *control_name, long variables, char **ControlNa
                     char **ValueString, char **IndirectName, char *inputFile);
 long GetWaveformValueFromFile(char *directory, char *rootname, char *waveformPV, CHANNEL_INFO *channelInfo);
 long GetWaveformValuesFromOneFile(CONTROL_NAME *control_name);
-long ReadPVValue(CONTROL_NAME *control_name, long add, char *outputFile);
-long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, char *outputFile, SDDS_DATASET *outTable);
+void ReadPVValue(CONTROL_NAME *control_name, char *outputFile);
+long AddCurrentValues(CONTROL_NAME *control_name);
+void saveDaemonExceptionHandler(struct exception_handler_args args);
+long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, char *outputFile, SDDS_DATASET *outTable, long firstTime);
 long SetupCAConnection(CONTROL_NAME *control_name);
 void FreeDataMemory(CONTROL_NAME *control_name);
 void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *outputRoot,
@@ -423,7 +437,7 @@ long WriteVectorFile(char *waveformPV, char *filename, void *waveformData, long 
                      long waveformDataType, char *TimeStamp, double RunStartTime);
 long WriteOneVectorFile(CONTROL_NAME *control_name, char *outputFile, char *TimeStamp, double RunStartTime);
 long SetPVValue(CONTROL_NAME *control_name, long dryRun);
-long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_TABLE *inTable);
+long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_TABLE *inTable, short numerical);
 void GetUserInformation(CONTROL_NAME *control_name);
 long SDDS_UnsetDupicateRows(SDDS_TABLE *inSet);
 void connection_callback(struct connection_handler_args event);
@@ -479,6 +493,8 @@ char *USAGE2 = "-daemon        run in daemon mode, that is, stay in background a
                If verify is requested, then it will read the values from the PVs\n\
                after they are set to verify they values were changed.\n\
 -add           only work for restore option, write PV in delta mode, i.e new_value=current_value+provided_value in input file.\n\
+               Nothing is written if the current value of a connected PV can not be read.\n\
+               String and waveform PVs are not changed.\n\
 -dryRun        pretend setting pvs, but only print out the pv values to be set \n\
 -logFile       file for logging the printout information. \n\
 -pendIOTime    specifies maximum time to wait for connections and\n\
@@ -506,7 +522,9 @@ char *USAGE3 = "-pipe          input/output data to the pipe.\n\
                specifies a string parameter whose value is a runControl PV description \n\
                record.\n\
 -numerical     return a numerical string value rather than a string for enumerated\n\
-               types.\n\
+               types. The output file records this in the NumericalEnums parameter, so that\n\
+               a restore sets the state with that number. With -restore, integers given\n\
+               for enumerated types are state numbers even without that parameter.\n\
 -waveform      provide the waveform rootname and directory for waveform PV's restore and save. \n\
                By default, the directory is pwd, \n\
                the rootname is the SnapshotFilename parameter in the input file. \n\
@@ -787,6 +805,9 @@ int main(int argc, char **argv) {
         SDDS_Bomb("too many filenames given");
     }
   }
+  /* A save daemon records which PVs it could not read and goes on. */
+  if (daemon && control_name->casave)
+    ca_add_exception_event(saveDaemonExceptionHandler, NULL);
   setup_other_caconnections(control_name);
   if (control_name->inputFilePV) {
     if (inputFile && !outputRoot)
@@ -919,15 +940,13 @@ void SignalEventHandler(int i) {
 void InitializeData(CONTROL_NAME *control_name) {
   if (!control_name)
     SDDS_Bomb("NULL control_name passed to InitializeData");
-  control_name->doubleValue = NULL;
-  control_name->numerical = 0;
+  control_name->numerical = control_name->numericalEnums = 0;
   control_name->waveformRootname = NULL;
   control_name->waveformExtension = NULL;
   control_name->oneWaveformFile = 0;
   control_name->saveWaveformFile = 0;
   control_name->fullname = 0;
   control_name->hasWaveform = 0;
-  control_name->waveformDataType = 0;
   control_name->waveformDir = NULL;
   control_name->outputFilePV = NULL;
   control_name->description = NULL;
@@ -952,12 +971,52 @@ void InitializeData(CONTROL_NAME *control_name) {
   control_name->ca_connect_time = 0;
 }
 
+/**
+ * @brief Returns nonzero if the IndirectName of a snapshot row refers to a waveform.
+ */
+static long IsWaveformRow(char *indirectName) {
+  return indirectName && strlen(indirectName) && !is_blank(indirectName) && strcmp(indirectName, "-") != 0;
+}
+
+/**
+ * @brief Replaces an allocated string by a copy of another one.
+ */
+static void ReplaceString(char **target, const char *text) {
+  free(*target);
+  *target = NULL;
+  if (!SDDS_CopyString(target, text))
+    SDDS_Bomb("memory allocation failure");
+}
+
+/**
+ * @brief Frees the waveform that was loaded from a file for a restore.
+ */
+static void FreeWaveform(CHANNEL_INFO *channelInfo) {
+  long j;
+  if (channelInfo->stringValue) {
+    for (j = 0; j < channelInfo->length; j++)
+      free(channelInfo->stringValue[j]);
+    free(channelInfo->stringValue);
+  }
+  free(channelInfo->waveformData);
+  free(channelInfo->bufferCopy);
+  channelInfo->stringValue = NULL;
+  channelInfo->waveformData = NULL;
+  channelInfo->bufferCopy = NULL;
+}
+
+/**
+ * @brief Stores the rows of the input file, and for a restore the waveforms they refer to.
+ *
+ * A daemon calls this again whenever it reads the input file.  Values and waveforms
+ * of an earlier snapshot are replaced, and PVs that are no longer listed become invalid.
+ */
 long UpdateDataInfo(CONTROL_NAME *control_name, long variables, char **ControlName,
                     char **ValueString, char **IndirectName, char *inputFile) {
-  long i;
+  long i, index, count, newpvs = 0;
+  long *known; /* position of each row's PV in the data, or -1 for a new PV */
   KEYED_EQUIVALENT **keyGroup; /*using qsort and binary search to find the existence */
-  long keyGroups = 0, index, count, newpvs = 0, hasWaveform = 0;
-  short *existed; /*indicates if the pv from input file is already contained in the data */
+  long keyGroups = 0;
 
   if (!variables) {
     return 1;
@@ -970,155 +1029,76 @@ long UpdateDataInfo(CONTROL_NAME *control_name, long variables, char **ControlNa
     fprintf(stderr, "The ValueString column is missing or has not value in the input file, unable to restore settings!\n");
     return 0;
   }
-  if (!control_name->variables) {
-    /*the first time of reading input file, where the data is empty */
-    control_name->variables = variables;
-    control_name->ControlName = (char **)malloc(sizeof(*(control_name->ControlName)) * variables);
-    control_name->IndirectName = (char **)malloc(sizeof(*(control_name->IndirectName)) * variables);
-    control_name->ValueString = (char **)malloc(sizeof(*(control_name->ValueString)) * variables);
-    control_name->CAError = (char *)malloc(sizeof(*(control_name->CAError)) * variables);
-    control_name->valid = (short *)malloc(sizeof(*control_name->valid) * variables);
-    control_name->newFlag = (short *)malloc(sizeof(*control_name->newFlag) * variables);
-    control_name->channelInfo = (CHANNEL_INFO *)malloc(sizeof(*control_name->channelInfo) * variables);
-    control_name->channelInfo[0].count = (long *)malloc(sizeof(long));
-    control_name->doubleValue = (double *)malloc(sizeof(double) * variables);
-    control_name->rowIndex = (long *)malloc(sizeof(long) * variables);
-    for (i = 0; i < variables; i++) {
-      control_name->rowIndex[i] = i;
-      control_name->newFlag[i] = 1;
-      control_name->valid[i] = 1;
-      SDDS_CopyString(&control_name->ControlName[i], ControlName[i]);
-      control_name->channelInfo[i].waveformData = NULL;
-      control_name->channelInfo[i].currentData = NULL;
-      control_name->channelInfo[i].bufferCopy = NULL;
-      control_name->IndirectName[i] = NULL;
-      control_name->channelInfo[i].stringValue = NULL;
-      if (control_name->carestore) {
-        if (IndirectName && IndirectName[i])
-          SDDS_CopyString(&control_name->IndirectName[i], IndirectName[i]);
-        else
-          SDDS_CopyString(&control_name->IndirectName[i], "-");
-      }
-      if (control_name->carestore) {
-        if (!ValueString || !ValueString[i]) {
-          fprintf(stderr, "The value is not provided for restoring pv values!\n");
-          return 0;
-        }
-
-        if (strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-") != 0) {
-          control_name->hasWaveform = 1;
-          if (!control_name->oneWaveformFile) {
-            if (!GetWaveformValueFromFile(control_name->waveformDir, control_name->waveformRootname,
-                                          control_name->ControlName[i],
-                                          &control_name->channelInfo[i])) {
-              fprintf(stderr, "Error in reading waveform values from file.\n");
-              exit(1);
-            }
-          }
-        }
-        SDDS_CopyString(&control_name->ValueString[i], ValueString[i]);
-      } else
-        control_name->ValueString[i] = (char *)malloc(sizeof(char) * 250);
-    }
-    if (control_name->carestore && control_name->hasWaveform && control_name->oneWaveformFile) {
-      /* read waveform values from one file */
-      GetWaveformValuesFromOneFile(control_name);
-    }
-  } else {
-    existed = (short *)malloc(sizeof(short) * variables);
-    for (i = 0; i < variables; i++) {
-      existed[i] = 0;
-    }
-    for (i = 0; i < control_name->variables; i++) {
-      control_name->valid[i] = 0;
-      control_name->newFlag[i] = 0;
-    }
-    /*set the valid to 0 if the pv does not exist in the new input file */
+  known = (long *)tmalloc(sizeof(*known) * variables);
+  for (i = 0; i < variables; i++)
+    known[i] = -1;
+  if (control_name->variables) {
     keyGroup = MakeSortedKeyGroups(&keyGroups, SDDS_STRING, control_name->ControlName, control_name->variables);
-    for (i = 0; i < variables; i++) {
-      if ((index = FindMatchingKeyGroup(keyGroup, keyGroups, SDDS_STRING, ControlName + i, 0)) >= 0) {
-        control_name->valid[index] = 1;
-        control_name->rowIndex[index] = i;
-        if (control_name->carestore) {
-          if (control_name->ValueString[index])
-            free(control_name->ValueString[index]);
-          if (control_name->IndirectName[index])
-            free(control_name->IndirectName[index]);
-          SDDS_CopyString(&control_name->ValueString[index], ValueString[i]);
-          SDDS_CopyString(&control_name->IndirectName[index], IndirectName && IndirectName[i] ? IndirectName[i] : "-");
-        }
-        existed[i] = 1;
-      } else
-        newpvs++;
-    }
+    for (i = 0; i < variables; i++)
+      known[i] = FindMatchingKeyGroup(keyGroup, keyGroups, SDDS_STRING, ControlName + i, 0);
     for (i = 0; i < keyGroups; i++) {
       free(keyGroup[i]->equivalent);
       free(keyGroup[i]);
     }
     free(keyGroup);
-    count = control_name->variables;
-    if (newpvs) {
-      control_name->variables += newpvs;
-      control_name->rowIndex = SDDS_Realloc(control_name->rowIndex, sizeof(*control_name->rowIndex) * control_name->variables);
-      control_name->ControlName = SDDS_Realloc(control_name->ControlName, sizeof(*control_name->ControlName) * control_name->variables);
-      control_name->ValueString = SDDS_Realloc(control_name->ValueString, sizeof(*control_name->ValueString) * control_name->variables);
-      control_name->IndirectName = SDDS_Realloc(control_name->IndirectName, sizeof(*control_name->IndirectName) * control_name->variables);
-      control_name->channelInfo = SDDS_Realloc(control_name->channelInfo, sizeof(*control_name->channelInfo) * control_name->variables);
-      control_name->CAError = SDDS_Realloc(control_name->CAError, sizeof(*control_name->CAError) * control_name->variables);
-      control_name->newFlag = SDDS_Realloc(control_name->newFlag, sizeof(*control_name->newFlag) * control_name->variables);
-      control_name->valid = SDDS_Realloc(control_name->valid, sizeof(*control_name->valid) * control_name->variables);
-      control_name->doubleValue = SDDS_Realloc(control_name->doubleValue, sizeof(*control_name->doubleValue) * control_name->variables);
-      for (i = 0; i < variables; i++) {
-        if (existed[i])
-          continue;
-        /*add new pvs to the data */
-        SDDS_CopyString(&control_name->ControlName[count], ControlName[i]);
-        control_name->rowIndex[count] = i;
-        control_name->IndirectName[count] = NULL;
-        control_name->ValueString[count] = NULL;
-        if (control_name->carestore) {
-          if (IndirectName && IndirectName[i])
-            SDDS_CopyString(&control_name->IndirectName[count], IndirectName[i]);
-          else
-            SDDS_CopyString(&control_name->IndirectName[count], "-");
-        }
-        control_name->channelInfo[count].waveformData = NULL;
-        control_name->channelInfo[count].currentData = NULL;
-        control_name->channelInfo[count].stringValue = NULL;
-        control_name->channelInfo[count].bufferCopy = NULL;
-        control_name->channelInfo[count].length = 1;
-        if (control_name->carestore) {
-          if (!ValueString || !ValueString[i]) {
-            fprintf(stderr, "No value provided for restoring pv values!");
-            return 0;
-          }
-          /* The new PV is stored at index count, not at its input row i. */
-          if (strlen(control_name->IndirectName[count]) && !is_blank(control_name->IndirectName[count]) && strcmp(control_name->IndirectName[count], "-") != 0) {
-            hasWaveform = 1;
-            if (!control_name->oneWaveformFile) {
-              if (!GetWaveformValueFromFile(control_name->waveformDir, control_name->waveformRootname,
-                                            control_name->ControlName[count],
-                                            &control_name->channelInfo[count])) {
-                fprintf(stderr, "Error in reading waveform values from file.\n");
-                exit(1);
-              }
-            }
-          }
-          SDDS_CopyString(&control_name->ValueString[count], ValueString[i]);
-        } else
-          control_name->ValueString[count] = (char *)malloc(sizeof(char) * 250);
-        control_name->valid[count] = 1;
-        control_name->newFlag[count] = 1;
-        count++;
+  }
+  for (i = 0; i < variables; i++)
+    if (known[i] < 0)
+      newpvs++;
+  count = control_name->variables;
+  for (i = 0; i < count; i++)
+    control_name->valid[i] = control_name->newFlag[i] = 0;
+  if (newpvs) {
+    control_name->variables += newpvs;
+    control_name->rowIndex = SDDS_Realloc(control_name->rowIndex, sizeof(*control_name->rowIndex) * control_name->variables);
+    control_name->ControlName = SDDS_Realloc(control_name->ControlName, sizeof(*control_name->ControlName) * control_name->variables);
+    control_name->ValueString = SDDS_Realloc(control_name->ValueString, sizeof(*control_name->ValueString) * control_name->variables);
+    control_name->IndirectName = SDDS_Realloc(control_name->IndirectName, sizeof(*control_name->IndirectName) * control_name->variables);
+    control_name->channelInfo = SDDS_Realloc(control_name->channelInfo, sizeof(*control_name->channelInfo) * control_name->variables);
+    control_name->CAError = SDDS_Realloc(control_name->CAError, sizeof(*control_name->CAError) * control_name->variables);
+    control_name->newFlag = SDDS_Realloc(control_name->newFlag, sizeof(*control_name->newFlag) * control_name->variables);
+    control_name->valid = SDDS_Realloc(control_name->valid, sizeof(*control_name->valid) * control_name->variables);
+    if (!control_name->rowIndex || !control_name->ControlName || !control_name->ValueString || !control_name->IndirectName ||
+        !control_name->channelInfo || !control_name->CAError || !control_name->newFlag || !control_name->valid)
+      SDDS_Bomb("memory allocation failure");
+  }
+  control_name->hasWaveform = 0;
+  for (i = 0; i < variables; i++) {
+    if ((index = known[i]) < 0) {
+      /*add new pvs to the data */
+      index = count++;
+      memset(control_name->channelInfo + index, 0, sizeof(*control_name->channelInfo));
+      control_name->ControlName[index] = control_name->IndirectName[index] = control_name->ValueString[index] = NULL;
+      ReplaceString(&control_name->ControlName[index], ControlName[i]);
+      ReplaceString(&control_name->IndirectName[index], "-");
+      control_name->CAError[index] = 'n';
+      control_name->newFlag[index] = 1;
+    }
+    control_name->valid[index] = 1;
+    control_name->rowIndex[index] = i;
+    if (!control_name->carestore)
+      continue;
+    if (!ValueString[i]) {
+      fprintf(stderr, "The value is not provided for restoring pv values!\n");
+      return 0;
+    }
+    ReplaceString(&control_name->ValueString[index], ValueString[i]);
+    ReplaceString(&control_name->IndirectName[index], IndirectName && IndirectName[i] ? IndirectName[i] : "-");
+    FreeWaveform(&control_name->channelInfo[index]);
+    if (IsWaveformRow(control_name->IndirectName[index])) {
+      control_name->hasWaveform = 1;
+      if (!control_name->oneWaveformFile &&
+          !GetWaveformValueFromFile(control_name->waveformDir, control_name->waveformRootname,
+                                    control_name->ControlName[index], &control_name->channelInfo[index])) {
+        fprintf(stderr, "Error in reading waveform values from file.\n");
+        exit(1);
       }
     }
-    free(existed);
-    if (hasWaveform)
-      control_name->hasWaveform = 1;
-    if (control_name->carestore && hasWaveform && control_name->oneWaveformFile) {
-      /* read waveform values from one file */
-      GetWaveformValuesFromOneFile(control_name);
-    }
+  }
+  free(known);
+  if (control_name->carestore && control_name->hasWaveform && control_name->oneWaveformFile) {
+    /* read waveform values from one file */
+    GetWaveformValuesFromOneFile(control_name);
   }
   /*setup ca connections */
   if (control_name->logFp)
@@ -1161,7 +1141,30 @@ char *getWaveformFileName(CONTROL_NAME *control_name, char *outputFile, char *wa
   }
   return filename;
 }
-long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, char *outputFile, SDDS_DATASET *outTable) {
+
+/**
+ * @brief Reads the first page of the input file, without the rows that are not to be used.
+ *
+ * Duplicates are removed for -unique, and PVs that were not read when a snapshot was
+ * saved are removed for a restore.  The rows are deleted, not only flagged, because
+ * SDDS_CopyPage() keeps the number of rows of its input.
+ *
+ * @return 1 on success, 0 if the file has no page.
+ */
+static long ReadInputPage(CONTROL_NAME *control_name, SDDS_DATASET *inSet) {
+  if (0 >= SDDS_ReadPage(inSet)) {
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    return 0;
+  }
+  if (control_name->carestore && !DeleteUnsavedRows(inSet, control_name->logFp))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (control_name->unique && SDDS_CountRowsOfInterest(inSet) > 0 &&
+      (!SDDS_UnsetDupicateRows(inSet) || !SDDS_DeleteUnsetRows(inSet)))
+    SDDS_Bomb("Error in unsetting duplicate rows of the input file");
+  return 1;
+}
+
+long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, char *outputFile, SDDS_DATASET *outTable, long firstTime) {
   char **ControlName, **IndirectName;
   char **ValueString;
   SDDS_DATASET inSet;
@@ -1194,7 +1197,8 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
     const char *columns[] = {"ValueString", "CAError", "Count", "Lineage", NULL};
     const char *parameters[] = {"TimeStamp", "StartTime", "Time", "LoginID", "EffectiveUID",
                                 "GroupID", "SnapType", "SnapshotDescription", "SnapshotFilename",
-                                "RequestFile", "ElapsedTimeToCAConnect", "ElapsedTimeToSave", "PendIOTime", NULL};
+                                "RequestFile", "ElapsedTimeToCAConnect", "ElapsedTimeToSave", "PendIOTime",
+                                "NumericalEnums", NULL};
     if (!checkNonEnumInputs(&inSet, columns, parameters))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
@@ -1209,14 +1213,22 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
     valuestringExist = valueStringEnum || SDDS_GetColumnType(&inSet, valueIndex) == SDDS_STRING;
   }
 
-  if (0 >= SDDS_ReadPage(&inSet)) {
-    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (!ReadInputPage(control_name, &inSet))
     return 0;
-  }
-  if (control_name->unique && !SDDS_UnsetDupicateRows(&inSet))
-    SDDS_Bomb("Error in unsetting duplicate rows of the input file");
   if (!(variables = SDDS_CountRowsOfInterest(&inSet))) {
+    /* A daemon must not use the rows of an earlier input file again. */
+    for (i = 0; i < control_name->variables; i++)
+      control_name->valid[i] = 0;
+    if (!SDDS_Terminate(&inSet))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     return 1;
+  }
+  if (control_name->carestore) {
+    double numericalEnums = 0;
+    if (SDDS_CheckParameter(&inSet, "NumericalEnums", NULL, SDDS_ANY_NUMERIC_TYPE, NULL) == SDDS_CHECK_OKAY &&
+        !SDDS_GetParameterAsDouble(&inSet, "NumericalEnums", &numericalEnums))
+      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    control_name->numericalEnums = control_name->numerical || numericalEnums != 0;
   }
   if (!(ControlName = (char **)SDDS_GetColumn(&inSet, "ControlName")))
     SDDS_Bomb("No data provided in the input file.");
@@ -1230,8 +1242,7 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
       if (valueStringEnum) {
         /* Waveform rows restore from their waveform files, so only scalar
          * rows send ValueString through Channel Access. */
-        short waveformRow = control_name->carestore && IndirectName && IndirectName[i] &&
-          strlen(IndirectName[i]) && !is_blank(IndirectName[i]) && strcmp(IndirectName[i], "-") != 0;
+        short waveformRow = control_name->carestore && IndirectName && IsWaveformRow(IndirectName[i]);
         if (!waveformRow && strlen(ValueString[i]) >= MAX_STRING_SIZE)
           SDDS_Bomb("Enum label exceeds the Channel Access string length limit.");
         /* Quotes in categorical labels are literal, not BURT formatting. */
@@ -1249,9 +1260,12 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
   if (control_name->casave) {
     if (!checkRemainingEnumPagesPreservePage(&inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  }
+  if (control_name->casave && firstTime) {
+    /* ReadDataAndSave opens the output files that follow. */
     if (!SDDS_InitializeCopy(outTable, &inSet, outputFile, "w"))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-    if (!WriteOutputLayout(outTable, &inSet))
+    if (!WriteOutputLayout(outTable, &inSet, control_name->numerical))
       SDDS_Bomb("Error in writing output layout!");
     if (!SDDS_CopyPage(outTable, &inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -1260,6 +1274,8 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
     if (SDDS_GetParameterIndex(&inSet, "SnapshotFilename") >= 0 &&
         SDDS_CheckParameter(&inSet, "SnapshotFilename", NULL, SDDS_STRING, stderr) != SDDS_CHECK_OKAY)
       SDDS_Bomb("SnapshotFilename must have string type");
+    free(control_name->waveformRootname);
+    control_name->waveformRootname = NULL;
     if (!SDDS_GetParameter(&inSet, "SnapshotFilename", &control_name->waveformRootname))
       SDDS_CopyString(&control_name->waveformRootname, inputFile);
   }
@@ -1293,7 +1309,7 @@ long ReadInputAndMakeCAConnections(CONTROL_NAME *control_name, char *inputFile, 
   return 1;
 }
 
-long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable) {
+long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable, short numerical) {
   short indirectExist = 0, valuestringExist = 0, CAErrorExist = 0, description = 0;
   short timestamp = 0, starttime = 0, loginid = 0, effectiveid = 0, groupid = 0, snaptype = 0, timeFlag = 0;
   short request = 0, snapshot = 0, countExist = 0, LineageExist = 0;
@@ -1396,8 +1412,99 @@ long WriteOutputLayout(SDDS_DATASET *outTable, SDDS_DATASET *inTable) {
 
   if (!pendiotimeExists && SDDS_DefineParameter(outTable, "PendIOTime", NULL, "seconds", NULL, NULL, SDDS_DOUBLE, NULL) < 0)
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  if (numerical && SDDS_GetParameterIndex(outTable, "NumericalEnums") < 0 &&
+      SDDS_DefineParameter(outTable, "NumericalEnums", NULL, NULL, "Nonzero if ValueString holds state numbers for enum PVs", NULL, SDDS_SHORT, NULL) < 0)
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   if (!SDDS_WriteLayout(outTable))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+  return 1;
+}
+
+/**
+ * @brief Returns nonzero if a PV is connected now.
+ */
+static long IsConnected(CHANNEL_INFO *channelInfo) {
+  return channelInfo->channelID && ca_state(channelInfo->channelID) == cs_conn;
+}
+
+/**
+ * @brief Finds the type and size of a PV and allocates the buffers for reading it.
+ *
+ * Called before every read, so that PVs are also used if they connect late or if
+ * their IOC restarts with another type or size.  The type and size of a waveform
+ * that was loaded for a restore are those of its file, and are not changed.
+ *
+ * @return 1 if the PV is connected and has a known type, 0 otherwise.
+ */
+static long SetupChannel(CONTROL_NAME *control_name, long i) {
+  CHANNEL_INFO *channelInfo = control_name->channelInfo + i;
+  long j, length, caType, dataType;
+
+  if (!IsConnected(channelInfo))
+    return 0;
+  length = ca_element_count(channelInfo->channelID);
+  caType = ca_field_type(channelInfo->channelID);
+  if (channelInfo->ready && channelInfo->length == length && channelInfo->caType == caType)
+    return 1;
+  switch (caType) {
+  case DBF_STRING:
+    dataType = SDDS_STRING;
+    break;
+  case DBF_ENUM:
+    if (control_name->casave ? control_name->numerical : control_name->numericalEnums && IsIntegerText(control_name->ValueString[i]))
+      dataType = SDDS_DOUBLE;
+    else
+      dataType = SDDS_STRING;
+    break;
+  case DBF_DOUBLE:
+    dataType = SDDS_DOUBLE;
+    break;
+  case DBF_FLOAT:
+    dataType = SDDS_FLOAT;
+    break;
+  case DBF_LONG:
+    dataType = SDDS_LONG;
+    break;
+  case DBF_SHORT:
+    dataType = SDDS_SHORT;
+    break;
+  case DBF_CHAR:
+    dataType = SDDS_CHARACTER;
+    break;
+  case DBF_NO_ACCESS:
+    fprintf(stderr, "Error: No access to PV %s\n", control_name->ControlName[i]);
+    exit(1);
+    break;
+  default:
+    return 0;
+  }
+  channelInfo->isEnumPV = caType == DBF_ENUM;
+  if (!channelInfo->scalarBuffer)
+    channelInfo->scalarBuffer = tmalloc(MAX_STRING_SIZE);
+  if (control_name->carestore) {
+    if (!channelInfo->waveformData && !channelInfo->stringValue) {
+      channelInfo->length = length;
+      channelInfo->dataType = dataType;
+    }
+    return 1;
+  }
+  /* The type or size changes only after a new connection, when no reply to an
+   * earlier read can come any more. */
+  FreeWaveform(channelInfo);
+  channelInfo->length = length;
+  channelInfo->dataType = dataType;
+  channelInfo->caType = caType;
+  ReplaceString(&control_name->IndirectName[i], length > 1 ? control_name->ControlName[i] : "-");
+  if (length > 1) {
+    if (dataType == SDDS_STRING) {
+      channelInfo->bufferCopy = tmalloc(MAX_STRING_SIZE * length);
+      channelInfo->waveformData = tmalloc(sizeof(char *) * length);
+      for (j = 0; j < length; j++)
+        ((char **)channelInfo->waveformData)[j] = channelInfo->bufferCopy + MAX_STRING_SIZE * j;
+    } else
+      channelInfo->waveformData = tmalloc(SizeOfDataType(dataType) * length);
+  }
+  channelInfo->ready = 1;
   return 1;
 }
 
@@ -1420,118 +1527,44 @@ long SetupCAConnection(CONTROL_NAME *control_name) {
       if (control_name->newFlag[j]) {
         channelInfo[j].flag = 0;
         if (ca_search(ControlName[j], &(channelInfo[j].channelID)) != ECA_NORMAL) {
+          channelInfo[j].channelID = NULL;
           if (control_name->verbose)
             fprintf(stderr, "error: problem doing search for %s\n",
                     control_name->ControlName[j]);
           else if (control_name->logFp)
             fprintf(control_name->logFp, "error: problem doing search for %s\n",
                     control_name->ControlName[j]);
-          control_name->CAError[j] = 'y';
-        } else
-          control_name->CAError[j] = 'n';
+        }
         newCount++;
       }
     }
   }
-  if (!newCount)
-    return 0;
-  if (ca_pend_io(control_name->pendIOTime) != ECA_NORMAL) {
-    if (control_name->verbose)
-      fprintf(stderr, "Error, Unable to setup connections for some pvs during the timeout %f seconds.\n", control_name->pendIOTime);
-    else if (control_name->logFp)
-      fprintf(control_name->logFp, "Error, Unable to setup connections for some pvs during the timeout %f seconds.\n", control_name->pendIOTime);
+  if (newCount) {
+    if (ca_pend_io(control_name->pendIOTime) != ECA_NORMAL) {
+      if (control_name->verbose)
+        fprintf(stderr, "Error, Unable to setup connections for some pvs during the timeout %f seconds.\n", control_name->pendIOTime);
+      else if (control_name->logFp)
+        fprintf(control_name->logFp, "Error, Unable to setup connections for some pvs during the timeout %f seconds.\n", control_name->pendIOTime);
+    }
+    getTimeBreakdown(&endtime, NULL, NULL, NULL, NULL, NULL, NULL);
+    control_name->ca_connect_time = endtime - starttime;
   }
-  getTimeBreakdown(&endtime, NULL, NULL, NULL, NULL, NULL, NULL);
-  control_name->ca_connect_time = endtime - starttime;
   for (i = 0; i < control_name->variables; i++) {
-    if (control_name->CAError[i] == 'y') {
+    if (!control_name->valid[i])
+      continue;
+    if (!channelInfo[i].channelID) {
       if (control_name->logFp)
         fprintf(control_name->logFp, "Error: unable to set up connection for %s\n", control_name->ControlName[i]);
       else
         fprintf(stderr, "Error: unable to setup connection for %s PV\n", control_name->ControlName[i]);
-      continue;
     }
-    /* Restored buffers use the file's element count and storage type. The
-     * connected PV may have a larger capacity or a different native type. */
-    long restoredWaveform = control_name->carestore &&
-      (channelInfo[i].waveformData || channelInfo[i].stringValue);
-    if (!restoredWaveform)
-      channelInfo[i].length = ca_element_count(channelInfo[i].channelID);
-    channelInfo[i].isEnumPV = ca_field_type(channelInfo[i].channelID) == DBF_ENUM;
-    if (control_name->newFlag[i]) {
-      if (!restoredWaveform && ((control_name->channelInfo[i].length == 1) || control_name->casave)) {
-        switch (ca_field_type(control_name->channelInfo[i].channelID)) {
-        case DBF_STRING:
-          control_name->channelInfo[i].dataType = SDDS_STRING;
-          break;
-        case DBF_ENUM:
-          control_name->channelInfo[i].isEnumPV = 1;
-          if (control_name->numerical)
-            control_name->channelInfo[i].dataType = SDDS_DOUBLE;
-          else
-            control_name->channelInfo[i].dataType = SDDS_STRING;
-          break;
-        case DBF_DOUBLE:
-          control_name->channelInfo[i].dataType = SDDS_DOUBLE;
-          break;
-        case DBF_FLOAT:
-          control_name->channelInfo[i].dataType = SDDS_FLOAT;
-          break;
-        case DBF_LONG:
-          control_name->channelInfo[i].dataType = SDDS_LONG;
-          break;
-        case DBF_SHORT:
-          control_name->channelInfo[i].dataType = SDDS_SHORT;
-          break;
-        case DBF_CHAR:
-          control_name->channelInfo[i].dataType = SDDS_CHARACTER;
-          break;
-        case DBF_NO_ACCESS:
-          fprintf(stderr, "Error: No access to PV %s\n", control_name->ControlName[i]);
-          exit(1);
-          break;
-        default:
-          /*fprintf(stderr, "Error: invalid datatype of PV %s\n",control_name->ControlName[i]);*/
-          control_name->CAError[i] = 'y';
-          /*
-                    if (control_name->verbose)
-                    fprintf(stderr,"Error: unable to set up connection for %s\n",control_name->ControlName[i]);
-                    else if (control_name->logFp) 
-                    fprintf(control_name->logFp,"Error: unable to setup connection for %s PV\n",control_name->ControlName[i]); */
-          break;
-        }
-      }
-    }
-    if (control_name->newFlag[i] && control_name->casave) {
-      if (control_name->channelInfo[i].length > 1) {
-        SDDS_CopyString(&control_name->IndirectName[i], control_name->ControlName[i]);
-        control_name->hasWaveform = 1;
-        if (control_name->oneWaveformFile) {
-          if (control_name->waveformDataType <= 0 || (SizeOfDataType(control_name->waveformDataType) <= SizeOfDataType(control_name->channelInfo[i].dataType)))
-            control_name->waveformDataType = control_name->channelInfo[i].dataType;
-        } else {
-          control_name->channelInfo[i].waveformData = tmalloc(SizeOfDataType(control_name->channelInfo[i].dataType) * control_name->channelInfo[i].length);
-        }
-      } else
-        SDDS_CopyString(&control_name->IndirectName[i], "-");
-    }
+    control_name->CAError[i] = SetupChannel(control_name, i) ? 'n' : 'y';
   }
-  if (control_name->casave && control_name->hasWaveform && control_name->oneWaveformFile) {
-    for (i = 0; i < control_name->variables; i++) {
-      if (control_name->channelInfo[i].length > 1) {
-        if (control_name->channelInfo[i].waveformData)
-          free(control_name->channelInfo[i].waveformData);
-        control_name->channelInfo[i].dataType = control_name->waveformDataType;
-        control_name->channelInfo[i].waveformData = tmalloc(SizeOfDataType(control_name->waveformDataType) * control_name->channelInfo[i].length);
-      }
-    }
-  }
-
   return 0;
 }
 
 void FreeDataMemory(CONTROL_NAME *control_name) {
-  long i, j;
+  long i;
   if (!control_name)
     return;
   if (control_name->rowIndex)
@@ -1542,17 +1575,9 @@ void FreeDataMemory(CONTROL_NAME *control_name) {
       free(control_name->IndirectName[i]);
     if (control_name->ValueString[i])
       free(control_name->ValueString[i]);
-    free(control_name->channelInfo[i].waveformData);
-    free(control_name->channelInfo[i].currentData);
-    free(control_name->channelInfo[i].bufferCopy);
-    if (control_name->channelInfo[i].stringValue) {
-      for (j = 0; j < control_name->channelInfo[i].length; j++)
-        free(control_name->channelInfo[i].stringValue[j]);
-      free(control_name->channelInfo[i].stringValue);
-    }
+    FreeWaveform(&control_name->channelInfo[i]);
+    free(control_name->channelInfo[i].scalarBuffer);
   }
-  if (control_name->doubleValue)
-    free(control_name->doubleValue);
   if (control_name->description)
     free(control_name->description);
   if (control_name->outputFilePV)
@@ -1563,7 +1588,6 @@ void FreeDataMemory(CONTROL_NAME *control_name) {
     free(control_name->waveformExtension);
   if (control_name->waveformDir)
     free(control_name->waveformDir);
-  free(control_name->channelInfo[0].count);
   free(control_name->CAError);
   free(control_name->ControlName);
   free(control_name->IndirectName);
@@ -1651,7 +1675,7 @@ long GetWaveformValuesFromOneFile(CONTROL_NAME *control_name) {
     waveformEnum = 1;
   }
   for (i = 0; i < control_name->variables; i++) {
-    if (strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-") != 0) {
+    if (control_name->valid[i] && IsWaveformRow(control_name->IndirectName[i])) {
 
       if ((index = match_string(control_name->ControlName[i], waveformPV, waveforms, EXACT_MATCH)) < 0) {
         fprintf(stderr, "waveform pv %s not found in waveform file %s.\n", control_name->ControlName[i], vectorFile);
@@ -1756,7 +1780,7 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
   char *outputFile = NULL;
   char *prevInput = NULL;
   char *linkname = NULL;
-  long firstTime = 1, settozero = 0;
+  long firstTime = 1, settozero = 0, done;
   struct stat input_stat;
   SDDS_DATASET outTable;
 
@@ -1775,7 +1799,7 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
     else
       outputFile = outputRoot;
   }
-  if (!ReadInputAndMakeCAConnections(control_name, inputFile, outputFile, &outTable))
+  if (!ReadInputAndMakeCAConnections(control_name, inputFile, outputFile, &outTable, firstTime))
     SDDS_Bomb("Error in reading input file and make ca connections!");
   if (!control_name->variables) {
     fprintf(stdout, "Warning: no pvs provided, nothing is done!\n");
@@ -1873,7 +1897,7 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
 
         if (strcmp(inputFile, prevInput) != 0 ||
             file_is_modified(inputFile, &linkname, &input_stat) || control_name->carestore) {
-          if (!ReadInputAndMakeCAConnections(control_name, inputFile, outputFile, &outTable))
+          if (!ReadInputAndMakeCAConnections(control_name, inputFile, outputFile, &outTable, firstTime))
             SDDS_Bomb("Error in reading input file");
         }
         /*
@@ -1906,6 +1930,7 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
     if (control_name->logFp)
       fprintf(control_name->logFp, "%s, signal handle received.\n", getHourMinuteSecond());
 
+    done = 1;
     /*take a snapshot and save it into output file */
     if (control_name->casave) {
       if (control_name->logFp)
@@ -1916,23 +1941,27 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
     if (control_name->carestore) {
       if (control_name->logFp)
         fprintf(control_name->logFp, "%s, setting values ...\n", getHourMinuteSecond());
-      if (add) {
-	/*read current values, and add it to value provided by the input file */
-	ReadPVValue(control_name, add, NULL);
-      }
-      if (!SetPVValue(control_name, dryRun))
+      /*read current values, and add it to value provided by the input file */
+      if (add && !AddCurrentValues(control_name)) {
+        fprintf(stderr, "Error: -add needs the current value of every connected PV; nothing was restored\n");
+        if (control_name->logFp)
+          fprintf(control_name->logFp, "Error: -add needs the current value of every connected PV; nothing was restored\n");
+        if (!daemon)
+          exit(1);
+        done = 0;
+      } else if (!SetPVValue(control_name, dryRun))
         SDDS_Bomb("Error in setting pv data");
     }
     if (control_name->casave) {
       if (control_name->logFp)
         fprintf(control_name->logFp, "%s, wrote to file %s\n", getHourMinuteSecond(), outputFile);
     }
-    if (control_name->carestore) {
+    if (control_name->carestore && done) {
       if (control_name->logFp)
         fprintf(control_name->logFp, "%s, setting PV values done.\n", getHourMinuteSecond());
     }
 
-    if (semaphoreFile) {
+    if (semaphoreFile && done) {
       FILE *fp;
       if ((fp = fopen(semaphoreFile, "w"))) {
         if (outputFile)
@@ -2043,165 +2072,208 @@ static long RestoredWaveformCount(CONTROL_NAME *control_name, long i, short warn
   return count;
 }
 
-static long IsInteger64(long dataType) {
-  return dataType == SDDS_LONG64 || dataType == SDDS_ULONG64;
+/**
+ * @brief Reports Channel Access exceptions without ending a save daemon for a lost IOC.
+ *
+ * The PVs of an IOC that disconnects or hangs are marked in the output file, and are
+ * read again for the next one.  Only errors that are more severe than a warning go to
+ * the shared handler, which exits.
+ */
+void saveDaemonExceptionHandler(struct exception_handler_args args) {
+  if (args.stat == ECA_DISCONN)
+    return; /* every read that was lost is reported by ReadChannels() */
+  if (CA_EXTRACT_SEVERITY(args.stat) != CA_K_WARNING) {
+    oag_ca_exception_handler(args);
+    return;
+  }
+  fprintf(stderr, "Warning: %s", ca_message(args.stat));
+  if (args.chid)
+    fprintf(stderr, " (%s)", ca_name(args.chid));
+  else if (args.ctx)
+    fprintf(stderr, " (%s)", args.ctx);
+  fprintf(stderr, "; continuing\n");
 }
 
-long ReadPVValue(CONTROL_NAME *control_name, long add, char *outputFile) {
-  long i, caErrors=0;
+/**
+ * @brief Reports a PV that was not read, to stderr for -verbose or else to the log file.
+ */
+static void ReportReadProblem(CONTROL_NAME *control_name, const char *message, long i) {
+  if (control_name->verbose)
+    fprintf(stderr, "Error%s %s\n", message, control_name->ControlName[i]);
+  else if (control_name->logFp)
+    fprintf(control_name->logFp, "Error%s %s\n", message, control_name->ControlName[i]);
+}
+
+/**
+ * @brief Returns the buffer for reading a PV, with its size, element count and CA type.
+ */
+static void *ReadBuffer(CHANNEL_INFO *channelInfo, size_t *bytes, long *count, long *caType) {
+  long isString = channelInfo->dataType == SDDS_STRING;
+  if (channelInfo->length > 1) {
+    *count = channelInfo->length;
+    *caType = DataTypeToCaType(channelInfo->dataType);
+    *bytes = (isString ? MAX_STRING_SIZE : SizeOfDataType(channelInfo->dataType)) * channelInfo->length;
+    return isString ? (void *)channelInfo->bufferCopy : channelInfo->waveformData;
+  }
+  *count = 1;
+  *caType = isString ? DBR_STRING : DBR_DOUBLE;
+  *bytes = isString ? MAX_STRING_SIZE : sizeof(double);
+  return channelInfo->scalarBuffer;
+}
+
+/**
+ * @brief Reads the PVs into their buffers and sets readStatus for each of them.
+ *
+ * ca_pend_io() reports only that some reply is missing, so the buffers are marked
+ * before the read to find out which PVs replied.  Waveforms are read only for a save.
+ */
+static void ReadChannels(CONTROL_NAME *control_name) {
   CHANNEL_INFO *channelInfo;
+  long i, count, caType, timedOut;
+  size_t bytes;
+  void *buffer;
 
-  channelInfo = control_name->channelInfo;
-
-  /*read data*/
   for (i = 0; i < control_name->variables; i++) {
-    caErrors = 0;
-    if (control_name->valid[i]) {
-      if (ca_state(channelInfo[i].channelID) != cs_conn || control_name->CAError[i] == 'y') {
-        if (control_name->verbose)
-          fprintf(stderr, "Error, no connection for %s\n", control_name->ControlName[i]);
-        else if (control_name->logFp)
-          fprintf(control_name->logFp, "Error, no connection for %s\n", control_name->ControlName[i]);
-        free(control_name->ValueString[i]);
-        SDDS_CopyString(&control_name->ValueString[i], "_NoConnection_");
-        control_name->CAError[i] = 'y';
-        continue;
-      }
-      if (control_name->carestore && channelInfo[i].length > 1 &&
-          !channelInfo[i].waveformData && !channelInfo[i].stringValue) {
-        /* A scalar snapshot row for an array PV has no buffer to read into;
-         * SetPVValue reports it and does not write the PV. */
-        continue;
-      }
-      if (channelInfo[i].length > 1) {
-        /* Restored buffers hold the file's element count, which may exceed
-         * the PV's current element count. */
-        long count = control_name->carestore ? RestoredWaveformCount(control_name, i, 0) : channelInfo[i].length;
-        control_name->hasWaveform = 1;
-        if (channelInfo[i].dataType == SDDS_STRING) {
-          if (!channelInfo[i].bufferCopy)
-            channelInfo[i].bufferCopy = tmalloc(sizeof(char) * (40 * channelInfo[i].length));
-          if (ca_array_get(DBR_STRING, count, channelInfo[i].channelID,
-                           channelInfo[i].bufferCopy) != ECA_NORMAL)
-            caErrors = 1;
-        } else {
-          void *buffer = channelInfo[i].waveformData;
-          if (IsInteger64(channelInfo[i].dataType)) {
-            if (!channelInfo[i].currentData)
-              channelInfo[i].currentData = tmalloc(sizeof(double) * channelInfo[i].length);
-            buffer = channelInfo[i].currentData;
-          }
-          if (ca_array_get(DataTypeToCaType(channelInfo[i].dataType),
-                           count,
-                           channelInfo[i].channelID,
-                           buffer) != ECA_NORMAL)
-            caErrors = 1;
-        }
-        if (caErrors) {
-          if (control_name->verbose)
-            fprintf(stderr, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-          else if (control_name->logFp)
-            fprintf(control_name->logFp, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-          control_name->CAError[i] = 'y';
-          free(control_name->ValueString[i]);
-          SDDS_CopyString(&control_name->ValueString[i], "_NoValueAvailable_");
-        } else {
-          control_name->CAError[i] = 'n';
-          free(control_name->ValueString[i]);
-          /* Without an output file or waveform rootname there is no waveform
-           * filename; keep a valid value instead of the freed pointer. */
-          if (!control_name->saveWaveformFile || (!outputFile && !control_name->waveformRootname))
-            SDDS_CopyString(&control_name->ValueString[i], "WaveformPV");
-          else
-	    SDDS_CopyString(&control_name->ValueString[i], getWaveformFileName(control_name, outputFile, control_name->IndirectName[i]));
-        }
-      } else {
-        ReserveValueString(&control_name->ValueString[i]);
-        if (channelInfo[i].dataType == SDDS_STRING) {
-          if (ca_get(DBR_STRING, channelInfo[i].channelID, control_name->ValueString[i]) != ECA_NORMAL)
-            caErrors = 1;
-        } else {
-          if (ca_get(DBR_DOUBLE,
-                     channelInfo[i].channelID, &control_name->doubleValue[i]) != ECA_NORMAL)
-            caErrors = 1;
-        }
-        if (caErrors) {
-          if (control_name->verbose)
-            fprintf(stderr, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-          else if (control_name->logFp)
-            fprintf(control_name->logFp, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-          if (control_name->ValueString[i])
-            free(control_name->ValueString[i]);
-          SDDS_CopyString(&control_name->ValueString[i], "_NoValueAvailable_");
-          control_name->CAError[i] = 'y';
-        } else
-          control_name->CAError[i] = 'n';
-      }
+    if (!control_name->valid[i])
+      continue;
+    channelInfo = control_name->channelInfo + i;
+    if (!SetupChannel(control_name, i)) {
+      channelInfo->readStatus = PV_NOT_CONNECTED;
+      ReportReadProblem(control_name, ", no connection for", i);
+      continue;
+    }
+    if (control_name->carestore && (channelInfo->length > 1 || channelInfo->waveformData || channelInfo->stringValue)) {
+      channelInfo->readStatus = PV_NOT_REQUESTED;
+      continue;
+    }
+    buffer = ReadBuffer(channelInfo, &bytes, &count, &caType);
+    MarkArrayUnread(buffer, bytes);
+    channelInfo->readStatus = PV_READ;
+    if (ca_array_get(caType, count, channelInfo->channelID, buffer) != ECA_NORMAL) {
+      channelInfo->readStatus = PV_NO_REPLY;
+      ReportReadProblem(control_name, ", unable to get value of", i);
     }
   }
-
-  if (ca_pend_io(control_name->pendIOTime) != ECA_NORMAL) {
-    for (i = 0; i < control_name->variables; i++) {
-      if (control_name->valid[i] && control_name->CAError[i] == 'y') {
-        if (control_name->verbose)
-          fprintf(stderr, "Error: Can not read value of %s\n", control_name->ControlName[i]);
-        else if (control_name->logFp)
-          fprintf(control_name->logFp, "Error: Can not read value of %s\n", control_name->ControlName[i]);
-      }
-    }
-  } else {
-    for (i = 0; i < control_name->variables; i++) {
-      if (control_name->valid[i] && control_name->CAError[i] == 'n' && channelInfo[i].currentData) {
-        long count = RestoredWaveformCount(control_name, i, 0);
-        memcpy(channelInfo[i].waveformData, channelInfo[i].currentData, sizeof(double) * count);
-        ConvertCaWaveform(channelInfo[i].waveformData, channelInfo[i].dataType, count);
-      }
-      if (channelInfo[i].length == 1) {
-	if (add && channelInfo[i].dataType!=SDDS_STRING && control_name->ValueString[i]!=NULL)
-	  control_name->doubleValue[i] += atof(control_name->ValueString[i]);
-        ReserveValueString(&control_name->ValueString[i]);
-        switch (channelInfo[i].dataType) {
-        case SDDS_DOUBLE:
-          if (channelInfo[i].isEnumPV)
-            sprintf(control_name->ValueString[i], "%.0f", control_name->doubleValue[i]);
-          else
-            sprintf(control_name->ValueString[i], "%.15le", control_name->doubleValue[i]);
-          break;
-        case SDDS_FLOAT:
-          sprintf(control_name->ValueString[i], "%.6le", control_name->doubleValue[i]);
-          break;
-        case SDDS_LONG64:
-        case SDDS_ULONG64:
-        case SDDS_LONG:
-        case SDDS_ULONG:
-        case SDDS_SHORT:
-        case SDDS_USHORT:
-        case SDDS_CHARACTER:
-          sprintf(control_name->ValueString[i], "%.0f", control_name->doubleValue[i]);
-          break;
-        case SDDS_STRING:
-          if (strchr(control_name->ValueString[i], ' ') != NULL) {
-            /*add quote before and after string values, to make the output results be the same
-                        as burtrb (otherwise, it is not necessary) */
-            strslide(control_name->ValueString[i], 1);
-            control_name->ValueString[i][0] = '\"';
-            strcat(control_name->ValueString[i], "\"");
-          }
-          break;
-        default:
-          fprintf(stderr, "Error: invalid datatype of PV %s for reading values\n", control_name->ControlName[i]);
-          exit(1);
-          break;
-        }
-      }
+  timedOut = ca_pend_io(control_name->pendIOTime) != ECA_NORMAL;
+  for (i = 0; i < control_name->variables; i++) {
+    channelInfo = control_name->channelInfo + i;
+    if (!control_name->valid[i] || channelInfo->readStatus != PV_READ)
+      continue;
+    buffer = ReadBuffer(channelInfo, &bytes, &count, &caType);
+    /* A few bytes could match the mark by chance, so without a timeout only
+     * buffers at least as long as the mark are judged by it. */
+    if ((timedOut || bytes >= sizeof(double)) && ArrayIsUnread(buffer, bytes)) {
+      channelInfo->readStatus = PV_NO_REPLY;
+      ReportReadProblem(control_name, ": Can not read value of", i);
     }
   }
-  return caErrors;
 }
 
+/**
+ * @brief Writes the value of a scalar numeric PV as text.
+ */
+static void FormatValue(char *text, size_t size, CHANNEL_INFO *channelInfo, double value) {
+  if (channelInfo->dataType == SDDS_DOUBLE && !channelInfo->isEnumPV)
+    snprintf(text, size, "%.15le", value);
+  else if (channelInfo->dataType == SDDS_FLOAT)
+    snprintf(text, size, "%.6le", value);
+  else
+    snprintf(text, size, "%.0f", value);
+}
+
+/**
+ * @brief Reads the PVs for a save and sets their ValueString and CAError.
+ */
+void ReadPVValue(CONTROL_NAME *control_name, char *outputFile) {
+  CHANNEL_INFO *channelInfo;
+  char text[400];
+  long i;
+
+  ReadChannels(control_name);
+  for (i = 0; i < control_name->variables; i++) {
+    if (!control_name->valid[i])
+      continue;
+    channelInfo = control_name->channelInfo + i;
+    control_name->CAError[i] = channelInfo->readStatus == PV_READ ? 'n' : 'y';
+    if (channelInfo->readStatus == PV_NOT_CONNECTED)
+      ReplaceString(&control_name->ValueString[i], "_NoConnection_");
+    else if (channelInfo->readStatus != PV_READ)
+      ReplaceString(&control_name->ValueString[i], "_NoValueAvailable_");
+    else if (channelInfo->length > 1) {
+      /* Without an output file or waveform rootname there is no waveform filename. */
+      if (!control_name->saveWaveformFile || (!outputFile && !control_name->waveformRootname))
+        ReplaceString(&control_name->ValueString[i], "WaveformPV");
+      else
+        ReplaceString(&control_name->ValueString[i], getWaveformFileName(control_name, outputFile, control_name->IndirectName[i]));
+    } else {
+      if (channelInfo->dataType != SDDS_STRING)
+        FormatValue(text, sizeof(text), channelInfo, *(double *)channelInfo->scalarBuffer);
+      else
+        /*add quote before and after string values with spaces, to make the output results be the same
+          as burtrb (otherwise, it is not necessary) */
+        snprintf(text, sizeof(text), strchr((char *)channelInfo->scalarBuffer, ' ') ? "\"%.*s\"" : "%.*s",
+                 MAX_STRING_SIZE - 1, (char *)channelInfo->scalarBuffer);
+      ReplaceString(&control_name->ValueString[i], text);
+    }
+  }
+}
+
+/**
+ * @brief Adds the current value of each PV to the value given in the snapshot, for -add.
+ *
+ * PVs to which nothing can be added are marked, so that SetPVValue() leaves them alone.
+ *
+ * @return 1 on success, 0 if a connected PV gave no current value.  The snapshot then holds
+ * only increments for some PVs, so nothing may be written.
+ */
+long AddCurrentValues(CONTROL_NAME *control_name) {
+  CHANNEL_INFO *channelInfo;
+  const char *problem;
+  char text[400], *end;
+  double value;
+  long i, failed = 0;
+
+  ReadChannels(control_name);
+  for (i = 0; i < control_name->variables; i++) {
+    if (!control_name->valid[i])
+      continue;
+    channelInfo = control_name->channelInfo + i;
+    channelInfo->skipPut = 0;
+    problem = NULL;
+    if (channelInfo->readStatus == PV_NOT_CONNECTED) {
+      /* It may connect before SetPVValue(), which must not write the increment. */
+      problem = "no connection for";
+    } else if (channelInfo->readStatus == PV_NO_REPLY) {
+      problem = "unable to read the current value of";
+      failed++;
+    } else if (channelInfo->readStatus == PV_NOT_REQUESTED) {
+      if (!channelInfo->waveformData && !channelInfo->stringValue)
+        continue; /* a scalar row for an array PV, reported by SetPVValue() */
+      problem = "-add does not apply to a waveform, so it does not change";
+    } else if (channelInfo->dataType == SDDS_STRING)
+      problem = "-add does not apply to text, so it does not change";
+    else {
+      value = strtod(control_name->ValueString[i], &end);
+      if (end == control_name->ValueString[i] || *end || !isfinite(value) ||
+          !isfinite(value += *(double *)channelInfo->scalarBuffer))
+        problem = "-add needs numbers, so it does not change";
+      else {
+        FormatValue(text, sizeof(text), channelInfo, value);
+        ReplaceString(&control_name->ValueString[i], text);
+      }
+    }
+    if (problem) {
+      channelInfo->skipPut = 1;
+      fprintf(stderr, "Error, %s %s\n", problem, control_name->ControlName[i]);
+      if (control_name->logFp)
+        fprintf(control_name->logFp, "Error, %s %s\n", problem, control_name->ControlName[i]);
+    }
+  }
+  return !failed;
+}
 
 long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *inputFile, char *outputFile, long firstTime) {
-  long i, j;
+  long i;
   char vectorOut[1024];
   char *TimeStamp, groupID[256], effectID[256];
   double RunStartTime, endTime;
@@ -2221,18 +2293,16 @@ long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *i
     }
     if (!SDDS_InitializeCopy(outTable, &inSet, outputFile, "w"))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-    if (0 >= SDDS_ReadPage(&inSet)) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+    if (!ReadInputPage(control_name, &inSet))
       return 0;
-    }
-    if (!WriteOutputLayout(outTable, &inSet))
+    if (!WriteOutputLayout(outTable, &inSet, control_name->numerical))
       SDDS_Bomb("Error in writing output layout!");
     if (!SDDS_CopyPage(outTable, &inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     if (!SDDS_Terminate(&inSet))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
-  ReadPVValue(control_name, 0, outputFile);
+  ReadPVValue(control_name, outputFile);
   /*write values to output file */
   getTimeBreakdown(&RunStartTime, NULL, NULL, NULL, NULL, NULL, &TimeStamp);
   if (!SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "TimeStamp", TimeStamp, NULL) ||
@@ -2248,6 +2318,12 @@ long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *i
       !SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "SnapshotDescription", control_name->description, NULL))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   
+  /* An input file that is a snapshot may define this for its own values. */
+  if (SDDS_CheckParameter(outTable, "NumericalEnums", NULL, SDDS_ANY_NUMERIC_TYPE, NULL) == SDDS_CHECK_OKAY &&
+      !SDDS_SetParametersFromDoubles(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "NumericalEnums",
+                                     control_name->numerical ? 1.0 : 0.0, NULL))
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+
   getTimeBreakdown(&endTime, NULL, NULL, NULL, NULL, NULL, NULL);
   if (!SDDS_SetParameters(outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, "ElapsedTimeToSave", endTime - RunStartTime,
                           "ElapsedTimeToCAConnect", control_name->ca_connect_time,
@@ -2264,12 +2340,10 @@ long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *i
                              "Count", control_name->channelInfo[i].length,
                              "Lineage", "-", NULL))
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
-      if (strlen(control_name->IndirectName[i]) && !is_blank(control_name->IndirectName[i]) && strcmp(control_name->IndirectName[i], "-")) {
+      /* A waveform that was not read has nothing to save.  Its file from an earlier
+       * save is left alone. */
+      if (control_name->CAError[i] == 'n' && IsWaveformRow(control_name->IndirectName[i])) {
         control_name->hasWaveform = 1;
-        if (control_name->channelInfo[i].dataType == SDDS_STRING) {
-          for (j = 0; j < control_name->channelInfo[i].length; j++)
-            ((char **)control_name->channelInfo[i].waveformData)[j] = (char *)&(control_name->channelInfo[i].bufferCopy[40 * j]);
-        }
         if (!outputFile && !control_name->waveformRootname) {
           fprintf(stderr, "The output root or the waveform rootname is not provided for saving waveform PV data (sddscasr).\n");
           exit(1);
@@ -2303,8 +2377,117 @@ long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *i
   return 1;
 }
 
+/**
+ * @brief Writes a whole number without a decimal point or exponent.
+ *
+ * @param text Receives the number, in a buffer of MAX_STRING_SIZE.  Digits beyond that are
+ * left out, which still leaves a number that is out of the range of every integer field.
+ * @param truncate If nonzero, the target is an integer field: a fraction is dropped, as the
+ * IOC does for text such as "3.7".  If zero, only numbers that are written exactly are accepted.
+ * @return 1 on success, 0 if value is not such a number.
+ */
+static long WholeNumberText(char *text, const char *value, long truncate) {
+  char digits[400], *end;
+  double number;
+
+  if (value[strspn(value, "0123456789+-.eE")])
+    return 0;
+  number = strtod(value, &end);
+  if (end == value || *end)
+    return 0;
+  if (!isfinite(number))
+    number = number > 0 ? DBL_MAX : -DBL_MAX;
+  if (!truncate && (number != trunc(number) || fabs(number) >= 1e37))
+    return 0;
+  snprintf(digits, sizeof(digits), "%.0f", trunc(number));
+  snprintf(text, MAX_STRING_SIZE, "%.*s", MAX_STRING_SIZE - 1, digits);
+  return 1;
+}
+
+/**
+ * @brief Sends one scalar value from a snapshot to its PV.
+ *
+ * An IOC converts text for an integer field only up to the first character that does
+ * not belong to an integer, so it takes "1.2e+06" as 1.  Channel Access presents 64-bit
+ * and unsigned 32-bit integer fields as double, so this cannot be known from the type.
+ * Whole numbers are therefore sent as text without a decimal point or exponent, which
+ * every field reads exactly and checks against its own range.  Other numbers go to
+ * double PVs as double.  Text for string and enum PVs is sent unchanged.
+ *
+ * @return The status of ca_put().
+ */
+static int PutScalarValue(CHANNEL_INFO *channelInfo, const char *value) {
+  char caString[MAX_STRING_SIZE], *end;
+  long caType = ca_field_type(channelInfo->channelID);
+  dbr_enum_t state;
+  double number;
+
+  if (caType == DBF_ENUM) {
+    /* The text of a state number may also be the label of a different state. */
+    if (channelInfo->dataType != SDDS_STRING && IsIntegerText(value) &&
+        (number = atof(value)) >= 0 && number <= USHRT_MAX) {
+      state = (dbr_enum_t)number;
+      return ca_put(DBR_ENUM, channelInfo->channelID, &state);
+    }
+  } else if (caType != DBF_STRING && caType != DBF_FLOAT && !IsIntegerText(value)) {
+    if (WholeNumberText(caString, value, caType != DBF_DOUBLE))
+      return ca_put(DBR_STRING, channelInfo->channelID, caString);
+    number = strtod(value, &end);
+    if (caType == DBF_DOUBLE && end != value && !*end && isfinite(number))
+      return ca_put(DBR_DOUBLE, channelInfo->channelID, &number);
+  }
+  /* DBR_STRING puts read MAX_STRING_SIZE bytes, which may be more than
+   * the restored value's allocation; send the same leading bytes from a
+   * buffer of that size instead. */
+  strncpy(caString, value, MAX_STRING_SIZE - 1);
+  caString[MAX_STRING_SIZE - 1] = '\0';
+  return ca_put(DBR_STRING, channelInfo->channelID, caString);
+}
+
+/**
+ * @brief Sends a waveform that is stored as text to its PV.
+ *
+ * Numbers are in a text column if they were saved in one file with string waveforms.
+ * For numeric PVs they are sent as whole numbers where that is possible, for the reason
+ * given for PutScalarValue().  They are sent as double to double PVs if any of them is not
+ * whole, and to character PVs if they are in range, because the IOC would accept text only
+ * as signed or only as unsigned.  The IOC refuses the other numbers that are out of range.
+ *
+ * @return The status of ca_array_put().
+ */
+static int PutTextWaveform(CHANNEL_INFO *channelInfo, long count) {
+  long i, integers = 1, numbers = 1, inRange = 1, caType = ca_field_type(channelInfo->channelID);
+  double *number;
+  char *whole, *end;
+  int status;
+
+  if (caType != DBF_STRING && caType != DBF_ENUM && caType != DBF_FLOAT) {
+    number = (double *)tmalloc(sizeof(*number) * count);
+    whole = (char *)tmalloc(MAX_STRING_SIZE * count);
+    memcpy(whole, channelInfo->bufferCopy, MAX_STRING_SIZE * count);
+    for (i = 0; i < count; i++) {
+      number[i] = strtod(channelInfo->stringValue[i], &end);
+      if (end == channelInfo->stringValue[i] || *end)
+        numbers = 0;
+      else if (number[i] < SCHAR_MIN || number[i] > UCHAR_MAX)
+        inRange = 0;
+      if (!IsIntegerText(channelInfo->stringValue[i]) &&
+          !WholeNumberText(whole + MAX_STRING_SIZE * i, channelInfo->stringValue[i], caType != DBF_DOUBLE))
+        integers = 0;
+    }
+    if (numbers && (caType == DBF_CHAR ? inRange : caType == DBF_DOUBLE && !integers))
+      status = ca_array_put(DBR_DOUBLE, count, channelInfo->channelID, number);
+    else
+      status = ca_array_put(DBR_STRING, count, channelInfo->channelID, whole);
+    free(number);
+    free(whole);
+    return status;
+  }
+  return ca_array_put(DBR_STRING, count, channelInfo->channelID, channelInfo->bufferCopy);
+}
+
 long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
-  long i, caErrors = 0;
+  long i, caErrors = 0, timedOut;
   CHANNEL_INFO *channelInfo;
   char **VS;
   struct dbr_ctrl_double *DV;
@@ -2313,7 +2496,11 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 
   for (i = 0; i < control_name->variables; i++) {
     if (control_name->valid[i]) {
-      if (ca_state(channelInfo[i].channelID) != cs_conn) {
+      if (channelInfo[i].skipPut) { /* reported by AddCurrentValues() */
+        control_name->CAError[i] = 'y';
+        continue;
+      }
+      if (!SetupChannel(control_name, i)) {
         fprintf(stderr, "Error, no connection for %s\n", control_name->ControlName[i]);
         if (control_name->logFp)
           fprintf(control_name->logFp, "Error, no connection for %s\n", control_name->ControlName[i]);
@@ -2328,11 +2515,8 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 	} else {
 	  long count = RestoredWaveformCount(control_name, i, 1);
 	  if (control_name->channelInfo[i].dataType == SDDS_STRING) {
-	    if (ca_array_put(DataTypeToCaType(control_name->channelInfo[i].dataType),
-			     count,
-			     control_name->channelInfo[i].channelID,
-			     control_name->channelInfo[i].bufferCopy) != ECA_NORMAL)
-	      caErrors = 1;
+            if (PutTextWaveform(&channelInfo[i], count) != ECA_NORMAL)
+              caErrors = 1;
 	  } else {
             if (!PutWaveformByDataType(control_name->ControlName[i],
                                        control_name->channelInfo[i].channelID,
@@ -2351,7 +2535,6 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 	}
       } else {
 	long elements = (long)ca_element_count(channelInfo[i].channelID);
-	char caString[MAX_STRING_SIZE];
 	if (elements > 1) {
 	  /* Writing a scalar to an array PV would silently truncate it. */
 	  fprintf(stderr, "Error, snapshot has a scalar value for %s but the PV has %ld elements; not restored\n",
@@ -2366,12 +2549,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 	  fprintf(stdout, "pretending writing value %s to pv %s\n", control_name->ValueString[i], control_name->ControlName[i]);
 	  control_name->CAError[i] = 'n';
 	} else {
-	  /* DBR_STRING puts read MAX_STRING_SIZE bytes, which may be more than
-	   * the restored value's allocation; send the same leading bytes from a
-	   * buffer of that size instead. */
-	  strncpy(caString, control_name->ValueString[i], MAX_STRING_SIZE - 1);
-	  caString[MAX_STRING_SIZE - 1] = '\0';
-	  if (ca_put(DBR_STRING, channelInfo[i].channelID, caString) != ECA_NORMAL) {
+          if (PutScalarValue(&channelInfo[i], control_name->ValueString[i]) != ECA_NORMAL) {
 	    fprintf(stderr, "Error, unable to set value of %s\n", control_name->ControlName[i]);
 	    if (control_name->logFp)
 	      fprintf(control_name->logFp, "Error, unable to set value of %s\n", control_name->ControlName[i]);
@@ -2408,6 +2586,8 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
     DV = (struct dbr_ctrl_double *)malloc(sizeof(struct dbr_ctrl_double) * control_name->variables);
     for (i = 0; i < control_name->variables; i++) {
       VS[i] = (char *)malloc(sizeof(char) * 250);
+      MarkArrayUnread(VS[i], MAX_STRING_SIZE);
+      MarkScalarUnread(&DV[i].value);
       if (control_name->valid[i] && control_name->CAError[i] == 'n') {
         caErrors = 0;
         /*No waveform checking yet*/
@@ -2430,10 +2610,12 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
       }
     }
 
-    if (ca_pend_io(control_name->pendIOTime) != ECA_NORMAL) {
+    timedOut = ca_pend_io(control_name->pendIOTime) != ECA_NORMAL;
+    if (timedOut) {
       for (i = 0; i < control_name->variables; i++) {
-        if (control_name->valid[i] && control_name->CAError[i] == 'n') {
-          if (ca_state(channelInfo[i].channelID) != cs_conn) {
+        if (control_name->valid[i] && control_name->CAError[i] == 'n' &&
+            channelInfo[i].length == 1 && !channelInfo[i].waveformData && !channelInfo[i].stringValue) {
+          if (channelInfo[i].dataType == SDDS_STRING ? ArrayIsUnread(VS[i], MAX_STRING_SIZE) : ScalarIsUnread(&DV[i].value)) {
             control_name->CAError[i] = 'y';
             fprintf(stderr, "Error: Can not read value of %s\n", control_name->ControlName[i]);
             if (control_name->logFp)
@@ -2449,6 +2631,11 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
           /* The restored value is copied with its exact length; make room
            * for the reformatted value written below. */
           ReserveValueString(&control_name->ValueString[i]);
+          /* PutScalarValue() sends a number such as 7.0 to an integer PV as 7. */
+          if (ca_field_type(channelInfo[i].channelID) != DBF_STRING && ca_field_type(channelInfo[i].channelID) != DBF_ENUM &&
+              channelInfo[i].dataType != SDDS_DOUBLE && channelInfo[i].dataType != SDDS_FLOAT &&
+              !IsIntegerText(control_name->ValueString[i]))
+            WholeNumberText(control_name->ValueString[i], control_name->ValueString[i], 1);
           switch (channelInfo[i].dataType) {
           case SDDS_DOUBLE:
             if (channelInfo[i].isEnumPV) {
@@ -2500,21 +2687,97 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
       }
     }
 
-    for (i = 0; i < control_name->variables; i++) {
-      if (VS[i]) {
+    /* A reply that comes after a timeout is still written to these buffers. */
+    if (!timedOut) {
+      for (i = 0; i < control_name->variables; i++)
         free(VS[i]);
-      }
+      free(DV);
     }
     free(VS);
-    free(DV);
   }
   return 1;
+}
+
+/**
+ * @brief Returns the type that holds the values of two waveform types without loss.
+ */
+static long CommonWaveformType(long type1, long type2) {
+  if (type1 == type2)
+    return type1;
+  if (type1 == SDDS_STRING || type2 == SDDS_STRING)
+    return SDDS_STRING;
+  if (type1 == SDDS_DOUBLE || type2 == SDDS_DOUBLE)
+    return SDDS_DOUBLE;
+  if (type1 == SDDS_FLOAT || type2 == SDDS_FLOAT) /* float holds integers only up to 2^24 */
+    return type1 == SDDS_LONG || type2 == SDDS_LONG ? SDDS_DOUBLE : SDDS_FLOAT;
+  return type1 == SDDS_LONG || type2 == SDDS_LONG ? SDDS_LONG : SDDS_SHORT;
+}
+
+/**
+ * @brief Copies a waveform that was read from a PV to another type.
+ *
+ * @param toType A type given by CommonWaveformType() for fromType.
+ * @return An allocated array.  For strings it holds allocated strings.
+ */
+static void *ConvertWaveform(void *data, long fromType, long toType, long length) {
+  void *converted = tmalloc((toType == SDDS_STRING ? sizeof(char *) : SizeOfDataType(toType)) * length);
+  char text[400];
+  double value;
+  long i;
+
+  for (i = 0; i < length; i++) {
+    switch (fromType) {
+    case SDDS_CHARACTER: /* Channel Access characters are unsigned */
+      value = ((unsigned char *)data)[i];
+      break;
+    case SDDS_SHORT:
+      value = ((short *)data)[i];
+      break;
+    case SDDS_LONG:
+      value = ((int32_t *)data)[i];
+      break;
+    case SDDS_FLOAT:
+      value = ((float *)data)[i];
+      break;
+    default:
+      value = ((double *)data)[i];
+      break;
+    }
+    switch (toType) {
+    case SDDS_SHORT:
+      ((short *)converted)[i] = (short)value;
+      break;
+    case SDDS_LONG:
+      ((int32_t *)converted)[i] = (int32_t)value;
+      break;
+    case SDDS_FLOAT:
+      ((float *)converted)[i] = (float)value;
+      break;
+    case SDDS_DOUBLE:
+      ((double *)converted)[i] = value;
+      break;
+    default:
+      snprintf(text, sizeof(text), fromType == SDDS_FLOAT ? "%.9g" : "%.17g", value);
+      ((char **)converted)[i] = NULL;
+      ReplaceString((char **)converted + i, text);
+      break;
+    }
+  }
+  return converted;
 }
 
 long WriteOneVectorFile(CONTROL_NAME *control_name, char *outputFile, char *TimeStamp, double RunStartTime) {
   char vectorOut[1024];
   SDDS_TABLE outTable;
   int32_t *index, i, j;
+  long waveformDataType = 0, dataType, length;
+  void *converted;
+
+  /* All pages share one column type.  PVs that were not read are included, so that the
+   * type does not depend on which IOCs replied. */
+  for (i = 0; i < control_name->variables; i++)
+    if (control_name->valid[i] && control_name->channelInfo[i].length > 1)
+      waveformDataType = waveformDataType ? CommonWaveformType(waveformDataType, control_name->channelInfo[i].dataType) : control_name->channelInfo[i].dataType;
 
   if (control_name->waveformRootname) {
     if (control_name->waveformDir)
@@ -2531,21 +2794,26 @@ long WriteOneVectorFile(CONTROL_NAME *control_name, char *outputFile, char *Time
       !SDDS_DefineSimpleParameter(&outTable, "TimeStamp", NULL, SDDS_STRING) ||
       !SDDS_DefineSimpleParameter(&outTable, "WaveformPV", NULL, SDDS_STRING) ||
       !SDDS_DefineSimpleColumn(&outTable, "Index", NULL, SDDS_LONG) ||
-      !SDDS_DefineSimpleColumn(&outTable, "Waveform", NULL, control_name->waveformDataType))
+      !SDDS_DefineSimpleColumn(&outTable, "Waveform", NULL, waveformDataType))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   if (!SDDS_WriteLayout(&outTable))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   for (i = 0; i < control_name->variables; i++) {
-    if (control_name->valid[i] && control_name->channelInfo[i].length > 1) {
-      index = (int32_t *)malloc(sizeof(*index) * control_name->channelInfo[i].length);
-      for (j = 0; j < control_name->channelInfo[i].length; j++)
+    if (control_name->valid[i] && control_name->CAError[i] == 'n' && control_name->channelInfo[i].length > 1) {
+      length = control_name->channelInfo[i].length;
+      dataType = control_name->channelInfo[i].dataType;
+      converted = NULL;
+      if (dataType != waveformDataType)
+        converted = ConvertWaveform(control_name->channelInfo[i].waveformData, dataType, waveformDataType, length);
+      index = (int32_t *)malloc(sizeof(*index) * length);
+      for (j = 0; j < length; j++)
         index[j] = j;
-      if (!SDDS_StartPage(&outTable, control_name->channelInfo[i].length))
+      if (!SDDS_StartPage(&outTable, length))
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
       if (!SDDS_SetColumn(&outTable, SDDS_BY_NAME,
-                          control_name->channelInfo[i].waveformData, control_name->channelInfo[i].length, "Waveform") ||
+                          converted ? converted : control_name->channelInfo[i].waveformData, length, "Waveform") ||
           !SDDS_SetColumn(&outTable, SDDS_BY_NAME,
-                          index, control_name->channelInfo[i].length, "Index") ||
+                          index, length, "Index") ||
           !SDDS_SetParameters(&outTable, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
                               "TimeStamp", TimeStamp,
                               "Time", RunStartTime,
@@ -2554,6 +2822,9 @@ long WriteOneVectorFile(CONTROL_NAME *control_name, char *outputFile, char *Time
           !SDDS_WritePage(&outTable))
         SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
       free(index);
+      if (converted && waveformDataType == SDDS_STRING)
+        SDDS_FreeStringArray((char **)converted, length);
+      free(converted);
     }
   }
   if (!SDDS_Terminate(&outTable))

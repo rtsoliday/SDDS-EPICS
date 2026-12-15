@@ -44,6 +44,18 @@ Advanced Photon Source.
   PV or Channel Access cannot represent.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) keeps running when an IOC is
   lost, and makes no updates until the trigger PV is back.
+- [`sddscasr`](doc/sddscasr.tex) and
+  [`sddspvasaverestore`](doc/sddspvasaverestore.tex) skip snapshot rows that
+  hold no saved value, instead of writing `_NoConnection_` to the PV. `-unique`
+  no longer leaves an empty row at the end of the file. Saves with `-numerical`
+  are marked with the parameter `NumericalEnums`, so that a restore sets the
+  state with that number and not a state whose label is that number. For older
+  files, give `-numerical` to the restore too. `cavput -numerical` does the same.
+- `sddscasr` restores numbers with an exponent to 64-bit and other integer PVs,
+  writes nothing with `-add` if a current value cannot be read, and keeps the
+  values of waveforms of different types in one file. Its save daemon marks PVs
+  that did not reply with `CAError` and goes on when an IOC is lost. Its restore
+  daemon reads waveform files again for every restore.
 
 ## Repository layout
 

@@ -42,6 +42,13 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
     including their enum keys. Enum-free snapshots are read as before.
     A scalar row whose PV now has more than one element is reported as an
     error for that PV and the PV is not written.
+    Rows whose \verb|CAError| is \verb|y|, or whose \verb|ValueString| is
+    \verb|_NoConnection_| or \verb|_NoValueAvailable_|, hold no value for
+    their PV. They are reported and skipped.
+    An integer given for an enumerated PV is a state number if the
+    \verb|NumericalEnums| parameter of the file is nonzero or if
+    {\tt -numerical} is given. Otherwise it is first compared with the state
+    labels.
     Waveform files may use SDDS6 enum columns; values are restored using their
     dictionary labels. Restores use the file's element count, including
     one-element waveforms, independently of the destination PV's capacity.
@@ -67,7 +74,10 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
   \item {\tt -waveform=[...]} --- configure saving or restoring waveform PV data.
   \item {\tt -runControlPV={string=<string>|parameter=<string>},pingTimeout=<value>,pingInterval=<value>} --- run control record and ping settings.
   \item {\tt -runControlDescription={string=<string>|parameter=<string>}} --- description string for run control logging.
-  \item {\tt -numerical} --- output numeric strings for enumerated PV types.
+  \item {\tt -numerical} --- output numeric strings for enumerated PV types,
+    and set the parameter \verb|NumericalEnums| of the output file to 1. With
+    {\tt -restore}, integers given for enumerated PVs are state numbers even if
+    the file does not have that parameter.
   \item {\tt -strict} --- require connected PV readings to match the
     \verb|ExpectNumeric| metadata. Without this option, mismatches are accepted
     for compatibility with older input files and the actual PV type is used.

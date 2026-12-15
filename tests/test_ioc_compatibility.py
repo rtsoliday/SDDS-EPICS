@@ -77,6 +77,9 @@ class IOC:
       'record(longout,"$(P)integer") {}',
       'record(stringout,"$(P)text") {}',
       'record(mbbo,"$(P)enum") { field(ZRST,"OFF") field(ONST,"ON") field(TWST,"AUTO") }',
+      # The text "1" is the label of state 0 and the number of state 1.
+      'record(mbbo,"$(P)gain") { field(ZRST,"1") field(ONST,"2") field(TWST,"5") }',
+      'record(int64out,"$(P)int64") {}',
       'record(waveform,"$(P)large") { field(FTVL,"DOUBLE") field(NELM,"100000") }',
       # Every IOC restart resets this record to 123.
       'record(ao,"$(P)preset") { field(VAL,"123") }',

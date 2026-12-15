@@ -39,7 +39,8 @@ usage: cavput [-list=<string>[=<value>][,<string>[=<value>]...]]
   \item {\tt -dryRun} --- Show PV names and values without sending to IOCs.
   \item {\tt -deltaMode} --- Treat values as deltas from current PV values; optional factor.
   \item {\tt -ramp} --- Ramp to the value in steps with an optional pause.
-  \item {\tt -numerical} --- Force conversion to numeric mode.
+  \item {\tt -numerical} --- Force conversion to numeric mode. An integer given for an
+    enumerated PV is then a state number, even if a state label has the same text.
   \item {\tt -charArray} --- Use string mode for char array PVs.
   \item {\tt -blunderAhead} --- Continue puts even if some PVs fail to connect; \verb|silently| suppresses errors.
   \item {\tt -provider} --- Select Channel Access ({\tt ca}) or PVAccess ({\tt pva}).
