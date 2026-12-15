@@ -137,9 +137,6 @@ def test_delta_limit_starts_at_the_present_value(ioc, tmp_path, variable, first,
 @pytest.mark.parametrize("number", SIGNALS)
 def test_interrupted_substeps_stop_and_return(ioc, tmp_path, program, number):
   variable = "index_limit=2, initial_value=5, final_value=105, substeps=50, substep_pause=0.5"
-  if program == "sddsvexperiment":
-    # This program also takes substeps to get to the initial value, starting one step below it.
-    variable = "index_limit=2, initial_value=105, final_value=205, substeps=50, substep_pause=0.5"
   files = _experiment(program, ioc, tmp_path, variable)
   with _running(ioc, tmp_path, program, *files, "-pendIOtime=3") as (process, log):
     _eventually(lambda: 6 < ioc.value("move") < 50, log)

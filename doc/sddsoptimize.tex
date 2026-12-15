@@ -168,7 +168,10 @@ Also two more columns and two parameters are defined:
   \item {\tt -knobFiles=<file1>[,<file2>...]} --- List of knob definition files.
   \item {\tt -measScript=<script>} --- Script for measuring PVs.
   \item {\tt -varScript=<script>} --- Script for setting setpoint PVs or tags.
-  \item {\tt -restartFile=<file>} --- Save optimized values for later use.
+  \item {\tt -restartFile=<file>} --- Save optimized values for later use as {\tt -varFile}.
+        The value of a knob is relative to the present values of its PVs. Once the PVs have their
+        best values, the knob is therefore 0 in this file, and its limits are shifted by the same
+        amount, so that the PVs keep their allowed range.
   \item {\tt -logFile=<file>} --- Write optimization data to an SDDS log.
   \item {\tt -extraLogFile=<file>} --- Additional PVs for logging.
   \item {\tt -pendIOtime=<seconds>} --- Channel access pendIO timeout.

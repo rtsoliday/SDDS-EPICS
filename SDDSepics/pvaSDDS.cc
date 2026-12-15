@@ -48,8 +48,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <inttypes.h>
+#include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
+#include <cadef.h>
+#include <epicsGuard.h>
+#include <epicsMutex.h>
 
 static uint32_t GetElementCountFromNelm(PVA_OVERALL *pva, long index, size_t currentCount);
 
@@ -96,6 +101,165 @@ public:
 private:
   epics::pvaClient::PvaClientMonitorPtr monitor;
 };
+
+/*
+  Refused Channel Access puts
+
+  An IOC answers a Channel Access put only if it refuses the value, with an exception for the
+  CA context of the channel. The "ca" provider of pvAccess reports a put as done without
+  waiting for that, and it does not pass on its CA context. It calls channelCreated() while
+  the context is attached, so the context is taken from there. Puts with a callback are no
+  alternative: the IOC holds them back while the record is busy, and a value could then
+  arrive after a newer one.
+
+  The first three objects are never deleted, because CA threads can still use them while
+  the program exits.
+*/
+static epicsMutex &caPutMutex = *new epicsMutex;
+static std::map<std::string, std::string> &caPutRefusals = *new std::map<std::string, std::string>; //reason by PV name
+static std::set<std::string> &caReadErrors = *new std::set<std::string>; //PVs that answered the reading with an error
+static std::map<std::string, chid> caPutChannels; //channels of the context of the "ca" provider
+
+static void CAExceptionHandler(struct exception_handler_args args) {
+  if (args.op == CA_OP_PUT && args.chid) {
+    epicsGuard<epicsMutex> guard(caPutMutex);
+    caPutRefusals[ca_name(args.chid)] = ca_message(args.stat);
+    return;
+  }
+  if (args.op == CA_OP_GET && args.chid && args.stat != ECA_DISCONN) {
+    epicsGuard<epicsMutex> guard(caPutMutex);
+    caReadErrors.insert(ca_name(args.chid));
+    return;
+  }
+  fprintf(stderr, "Channel Access exception: %s%s%s\n", ca_message(args.stat),
+          args.ctx ? ", " : "", args.ctx ? args.ctx : "");
+}
+
+class CAContextFinder : public epics::pvAccess::ChannelRequester {
+public:
+  CAContextFinder() : context(NULL) {
+  }
+  virtual std::string getRequesterName() {
+    return "pvaSDDS";
+  }
+  virtual void channelCreated(const epics::pvData::Status &status,
+                              epics::pvAccess::Channel::shared_pointer const &channel) {
+    context = ca_current_context();
+  }
+  virtual void channelStateChange(epics::pvAccess::Channel::shared_pointer const &channel,
+                                  epics::pvAccess::Channel::ConnectionState connectionState) {
+  }
+  struct ca_client_context *context;
+};
+
+//Attaches this thread to a CA context, and returns it to its own context at the end
+class CAContextGuard {
+public:
+  explicit CAContextGuard(struct ca_client_context *context) : previous(ca_current_context()) {
+    if (previous)
+      ca_detach_context();
+    attached = ca_attach_context(context) == ECA_NORMAL;
+  }
+  ~CAContextGuard() {
+    if (attached)
+      ca_detach_context();
+    if (previous)
+      ca_attach_context(previous);
+  }
+  bool attached;
+
+private:
+  struct ca_client_context *previous;
+};
+
+/*
+  Find the CA context of the "ca" provider, and receive its exceptions from now on.
+  Returns NULL if the context can't be found.
+*/
+static struct ca_client_context *GetCAProviderContext(const std::string &channelName) {
+  static epics::pvAccess::ChannelProvider::weak_pointer knownProvider;
+  static struct ca_client_context *context = NULL;
+  epics::pvAccess::ChannelProvider::shared_pointer provider =
+    epics::pvAccess::ChannelProviderRegistry::clients()->getProvider("ca");
+
+  if (provider && knownProvider.lock() == provider)
+    return context;
+  //The provider ends with its last channel, and its CA context and channels with it
+  context = NULL;
+  caPutChannels.clear();
+  knownProvider = provider;
+  if (provider) {
+    std::tr1::shared_ptr<CAContextFinder> finder(new CAContextFinder());
+    provider->createChannel(channelName, finder);
+    context = finder->context;
+  }
+  if (context) {
+    CAContextGuard guard(context);
+    if (!guard.attached || ca_add_exception_event(CAExceptionHandler, NULL) != ECA_NORMAL)
+      context = NULL;
+  }
+  if (!context)
+    fprintf(stderr, "Warning: unable to find out whether PVs refuse values that are sent with Channel Access\n");
+  return context;
+}
+
+/*
+  Wait until the IOCs have processed the Channel Access puts that were just issued, and find
+  the PVs that refused them. Each PV is read once: an IOC works in order, so a refusal
+  arrives before the reading. This does not wait for records that process slowly. A PV that
+  can't be read is not an error here.
+*/
+static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct ca_client_context *context) {
+  long failures = 0;
+  bool searching = false;
+  bool complete;
+  //An answer always contains the end of a string
+  std::vector<char> &answers = *new std::vector<char>(puts.size() * MAX_STRING_SIZE, 'x');
+  CAContextGuard guard(context);
+
+  if (!guard.attached) {
+    delete &answers;
+    return 0;
+  }
+  for (size_t i = 0; i < puts.size(); i++) {
+    const std::string &name = pva->pvaChannelNames[puts[i]];
+    chid channel;
+    if (caPutChannels.find(name) == caPutChannels.end() &&
+        ca_create_channel(name.c_str(), NULL, NULL, CA_PRIORITY_DEFAULT, &channel) == ECA_NORMAL) {
+      caPutChannels[name] = channel;
+      searching = true;
+    }
+  }
+  //The PVs are connected already, so a longer limit than the one of the user only matters on a slow network
+  if (searching)
+    ca_pend_io(pva->pendIOTime > 5 ? pva->pendIOTime : 5);
+  for (size_t i = 0; i < puts.size(); i++) {
+    std::map<std::string, chid>::iterator channel = caPutChannels.find(pva->pvaChannelNames[puts[i]]);
+    if (channel != caPutChannels.end() && ca_state(channel->second) == cs_conn &&
+        ca_get(DBR_STRING, channel->second, &answers[i * MAX_STRING_SIZE]) == ECA_NORDACCESS)
+      answers[i * MAX_STRING_SIZE] = 0;
+  }
+  complete = ca_pend_io(pva->pendIOTime) == ECA_NORMAL;
+
+  epicsGuard<epicsMutex> refusalGuard(caPutMutex);
+  for (size_t i = 0; i < puts.size(); i++) {
+    const std::string &name = pva->pvaChannelNames[puts[i]];
+    std::map<std::string, std::string>::iterator refusal = caPutRefusals.find(name);
+    if (refusal != caPutRefusals.end()) {
+      fprintf(stderr, "error: %s refused the value: %s\n", name.c_str(), refusal->second.c_str());
+    } else if (memchr(&answers[i * MAX_STRING_SIZE], 0, MAX_STRING_SIZE) == NULL && !caReadErrors.count(name)) {
+      fprintf(stderr, "error: no answer from %s after the \"put\" request, so it may not have the new value\n", name.c_str());
+    } else {
+      continue;
+    }
+    pva->pvaData[puts[i]].putFailed = true;
+    failures++;
+  }
+  //Otherwise, the CA library writes answers that arrive later to this memory
+  if (complete)
+    delete &answers;
+  return failures;
+}
 
 static bool EnsureGetReadingCapacity(PVA_OVERALL *pva, long index, long required) {
   PVA_DATA_ALL_READINGS *readings = &pva->pvaData[index];
@@ -399,6 +563,7 @@ void allocPVA(PVA_OVERALL *pva, long PVs, long repeats) {
     pva->pvaData[j].havePutPtr = false;
     pva->pvaData[j].haveMonitorPtr = false;
     pva->pvaData[j].putPrepared = false;
+    pva->pvaData[j].putFailed = false;
     pva->pvaData[j].units = NULL;
     pva->pvaData[j].alarmSeverity = 0;
     pva->pvaData[j].L1Ptr = j;
@@ -412,6 +577,7 @@ void allocPVA(PVA_OVERALL *pva, long PVs, long repeats) {
   pva->useMonitorCallbacks = false;
   pva->usePutCallbacks = false;
   pva->includeAlarmSeverity = false;
+  pva->pendIOTime = 10;
 
   pva->numMultiChannels = 1;
   pva->pvaClientMultiChannelPtr.resize(pva->numMultiChannels);
@@ -491,6 +657,7 @@ void reallocPVA(PVA_OVERALL *pva, long PVs, long repeats) {
     pva->pvaData[j].havePutPtr = false;
     pva->pvaData[j].haveMonitorPtr = false;
     pva->pvaData[j].putPrepared = false;
+    pva->pvaData[j].putFailed = false;
     pva->pvaData[j].units = NULL;
     pva->pvaData[j].alarmSeverity = 0;
     pva->pvaData[j].L1Ptr = j;
@@ -673,6 +840,7 @@ void ConnectPVA(PVA_OVERALL *pva, double pendIOTime) {
   epics::pvData::shared_vector<epics::pvData::boolean> connected(pva->numPVs);
   std::map<std::pair<std::string, std::string>, long> channels;
 
+  pva->pendIOTime = pendIOTime;
   i = 0;
   for (j = 0; j < pva->numPVs; j++) {
     if (pva->pvaProvider[j].compare("pva") == 0) {
@@ -2541,9 +2709,12 @@ long PrepPut(PVA_OVERALL *pva, long index, char **value, long length) {
 
 /*
   Put the values from the pva structure and send them to the PVs. See cavput.cc for an example on how to populate this pva structure.
+  Returns 1 if there was a problem. If PVs refused their values or did not answer, the other PVs were set, and putFailed tells which ones.
 */
 long PutPVAValues(PVA_OVERALL *pva) {
-  long i, j, num = 0;
+  long i, j, num = 0, failures = 0;
+  std::vector<long> caPuts;
+  struct ca_client_context *caContext = NULL;
   std::string id;
   epics::pvData::Status status;
 
@@ -2674,6 +2845,18 @@ long PutPVAValues(PVA_OVERALL *pva) {
   }
 
   for (i = 0; i < pva->numPVs; i++) {
+    pva->pvaData[i].putFailed = false;
+    if (pva->pvaData[i].putPrepared && !pva->pvaData[i].skip && !pva->usePutCallbacks &&
+        pva->pvaProvider[i].compare("ca") == 0)
+      caPuts.push_back(i);
+  }
+  if (!caPuts.empty() && (caContext = GetCAProviderContext(pva->pvaChannelNames[caPuts[0]]))) {
+    epicsGuard<epicsMutex> guard(caPutMutex);
+    caPutRefusals.clear();
+    caReadErrors.clear();
+  }
+
+  for (i = 0; i < pva->numPVs; i++) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
@@ -2701,11 +2884,15 @@ long PutPVAValues(PVA_OVERALL *pva) {
           putFailed = true;
         }
         if (putFailed || !status.isSuccess()) {
-          fprintf(stderr, "error: %s did not respond to the \"put\" request\n", pva->pvaChannelNames[i].c_str());
-          return (1);
+          fprintf(stderr, "error: %s did not accept the \"put\" request%s%s\n", pva->pvaChannelNames[i].c_str(),
+                  status.getMessage().empty() ? "" : ": ", status.getMessage().c_str());
+          pva->pvaData[i].putFailed = true;
+          failures++;
         }
       }
     }
+    if (caContext)
+      failures += CheckCAPuts(pva, caPuts, caContext);
   }
   for (i = 0; i < pva->numPVs; i++) {
     if (pva->pvaData[i].skip == true) {
@@ -2722,7 +2909,7 @@ long PutPVAValues(PVA_OVERALL *pva) {
       pva->pvaData[i].putPrepared = false;
     }
   }
-  return (0);
+  return (failures ? 1 : 0);
 }
 
 /*

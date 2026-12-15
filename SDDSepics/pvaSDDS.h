@@ -183,6 +183,7 @@ typedef struct
   double mean, median, sigma, min, max, spread, stDev, rms, MAD;
   bool haveGetPtr, havePutPtr, haveMonitorPtr;
   bool putPrepared;
+  bool putFailed; //PutPVAValues found that the PV refused the last value, or did not answer
   char *units;
   int alarmSeverity;
   int L1Ptr;
@@ -220,6 +221,7 @@ typedef struct
   long numPVs, prevNumPVs, numInternalPVs, prevNumInternalPVs, numNotConnected;
   PVA_DATA_ALL_READINGS *pvaData;
   bool limitGetReadings;
+  double pendIOTime; //Time limit in seconds for answers to puts, set by ConnectPVA
 } PVA_OVERALL;
 
 void allocPVA(PVA_OVERALL *pva, long PVs);

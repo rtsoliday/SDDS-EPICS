@@ -50,7 +50,9 @@ Optional columns are:
   \item {\tt -controlName=<PVname>,<value1>[,<value2>]} --- Optional. Specifies a PV to be
                 alternated. If only one value is given, then the second value
                 is taken to be pre-existing. These values are synchronized with
-                the snapshot files if they are present.
+                the snapshot files if they are present. A value may be a number, or text
+                for a string PV or the label of a state. No PV is changed if a value
+                cannot be sent, for example because it is not a state of the PV.
   \item {\tt -interval=<interval1>[,<interval2>]} ---  Optional. \verb+<interval1>+ and \verb+<interval2>+
                  are the durations of PV value sets 1 and 2, respectively.
                  If \verb+<interval2>+ isn't present, then \verb+<interval2>+=\verb+<interval1>+.
@@ -58,6 +60,7 @@ Optional columns are:
   \item {\tt -cycles=<number>} --- Optional number of cycles. Default is 1.
   \item {\tt -finalSet=\{original|first|second\}} --- Optional. Specifies which PV value set to apply at normal termination.
                  \verb+original+, \verb+first+, and \verb+second+ mean the pre-existing values, first set, and second set respectively.
+                 The default is \verb+original+.
                  During abnormal termination, the PVs are returned to their pre-existing values.
   \item {\tt -pendIOtime=<seconds>} --- Optional time to wait for channel access operations.
   \item {\tt -prompt} --- Optionally toggles values only on a \verb+<CR>+ key press.

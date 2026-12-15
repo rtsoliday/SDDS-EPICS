@@ -1151,6 +1151,18 @@ typedef struct
 } SDDSCONTROLLAW_GLOBAL;
 SDDSCONTROLLAW_GLOBAL *sddscontrollawGlobal;
 
+/**
+ * @brief Checks the value of the PV that gives the number of readings to average.
+ *
+ * Without a reading, the average would be 0, which looks like a good readback.
+ *
+ * @param value Value of the PV.
+ * @return 1 if the value rounds to at least one reading, and can be a number of readings at all.
+ */
+static int isNumberToAverage(double value) {
+  return value >= 0.5 && value < 1e9;
+}
+
 
 #if defined(vxWorks)
 int sddsIocControlLaw(char *name, char *options)
@@ -1184,7 +1196,7 @@ int main(int argc, char **argv)
   GENERATIONS generations;
   double factor;
   double startReadTime = 0, endReadTime = 0, averageTime = 0, previousAverage = 0;
-  long pre_n = 1;
+  short averageWarning = 0; /* a warning about the value of the averaging PV was printed */
 #if defined(DBAccess)
   long microSeconds;
 #endif
@@ -1837,9 +1849,15 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
     }
 #endif
     if (sddscontrollawGlobal->loopParam.averagePV) {
-      pre_n = aveParam.n;
       readPVs(&sddscontrollawGlobal->loopParam.averagePV, &aveParam.n2, &sddscontrollawGlobal->loopParam.averagePVInfo, 1, NULL, pendIOTime);
-      aveParam.n = round(aveParam.n2);
+      if (isNumberToAverage(aveParam.n2)) {
+        aveParam.n = round(aveParam.n2);
+        averageWarning = 0;
+      } else if (!averageWarning) {
+        averageWarning = 1;
+        fprintf(stderr, "Warning: %s is %g, which is not a number of readings to average. Still using %ld.\n",
+                sddscontrollawGlobal->loopParam.averagePV, aveParam.n2, aveParam.n);
+      }
     }
     if (sddscontrollawGlobal->loopParam.intervalPV) {
       readPVs(&sddscontrollawGlobal->loopParam.intervalPV, &sddscontrollawGlobal->loopParam.interval, &sddscontrollawGlobal->loopParam.intervalPVInfo, 1, NULL, pendIOTime);
@@ -1880,8 +1898,7 @@ Link date: " __DATE__ " " __TIME__ ", SVN revision: " SVN_VERSION ", " EPICS_VER
       debugTime[1] = getTimeInSecs();
 #endif
     if ((sddscontrollawGlobal->loopParam.intervalPV) || (sddscontrollawGlobal->loopParam.averagePV)) {
-      if ((pre_n > 1) && (!sddscontrollawGlobal->loopParam.intervalPV))
-        sddscontrollawGlobal->loopParam.interval += (pre_n - 1) * aveParam.interval;
+      /* The readings are averaged within the interval, so they don't make it longer */
       if (aveParam.n > 1) {
         if (sddscontrollawGlobal->loopParam.interval < (aveParam.n - 1) * aveParam.interval) {
           fprintf(stderr, "Time interval between corrections (%e) is too short for the averaging requested (%ldx%e).\n", sddscontrollawGlobal->loopParam.interval, (aveParam.n - 1), aveParam.interval);
@@ -6297,7 +6314,7 @@ long parseArguments(char ***argv,
             SDDS_Bomb("invalid -average syntax (unknown qualifier)");
           }
           readPVs(&loopParam->averagePV, &aveParam->n2, &loopParam->averagePVInfo, 1, NULL, *pendIOTime);
-          aveParam->n = round(aveParam->n2);
+          aveParam->n = isNumberToAverage(aveParam->n2) ? round(aveParam->n2) : 0;
         } else {
           if (sscanf(s_arg[i_arg].list[1], "%ld", &aveParam->n) != 1) {
             fprintf(stderr, "bad -average syntax.\n");

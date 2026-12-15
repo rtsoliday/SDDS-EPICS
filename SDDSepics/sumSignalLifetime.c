@@ -64,6 +64,7 @@
 #  include <unistd.h>
 #endif
 #include <cadef.h>
+#include <epicsMutex.h>
 #include <epicsTime.h>
 
 #define CLO_TRIGGERPV 0
@@ -213,6 +214,7 @@ typedef struct
   double *t, *S;
   long nSamples, maxSamples;
   short readingValid; /* Last poll succeeded and was not in INVALID alarm. */
+  short stampWarning; /* A warning was printed because the timestamps went back. */
   epicsTimeStamp lastStamp;
   struct dbr_time_double reading;
   /* Used only for other (non-sum-signal) PVs */
@@ -221,7 +223,7 @@ typedef struct
   double mean, stDev, min, max;    /* statistics over the fit window; NaN if no samples */
 } BPM_DATA;
 
-/* Injection trigger state, updated by CA callback (non-preemptive context). */
+/* Injection trigger state, updated by CA callbacks. */
 typedef struct
 {
   char *PV;
@@ -264,6 +266,10 @@ typedef struct
 
 static double referenceTime = 0;
 static short useLocalTimeStamps = 0;
+static double maximumTriggerDelay; /* An injection with an IOC timestamp that differs more than this gets the local time */
+/* CA callbacks change trigger and period in another thread.  Lock dataMutex to use anything
+   but their PV and channelID, which don't change after the setup. */
+static epicsMutexId dataMutex = NULL;
 static TRIGGER_DATA trigger;
 static PERIOD_DATA period;
 
@@ -271,11 +277,13 @@ void lifetimeExceptionHandler(struct exception_handler_args args);
 void triggerConnectionHandler(struct connection_handler_args args);
 void triggerEventHandler(struct event_handler_args event);
 void periodEventHandler(struct event_handler_args event);
+void takeTriggerAndPeriod(TRIGGER_DATA *triggerNow, PERIOD_DATA *periodNow);
 char *resolvePVName(char *name, char **controlName, char **readbackName, long n);
 long isNamed(char *name, char *controlName, char *readbackName);
 double stampToRelativeTime(epicsTimeStamp *stamp);
 double relativeTimeNow(void);
 void addSample(BPM_DATA *bpm, double t, double S);
+long orderSamples(BPM_DATA *bpm, double t, double tLocal);
 void discardSamplesBefore(BPM_DATA *bpm, long nBPMs, double tStart);
 long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, short everyReading);
 void computeChannelStatistics(BPM_DATA *pv, long nPVs, double tStart, double tEnd);
@@ -329,6 +337,8 @@ int main(int argc, char **argv) {
   double now, nextSampleTime, fitStartTime, lastUpdateTime, lastPingTime, waitTime;
   double tInjFirst, tInjLast, injectionCount;
   short injection;
+  TRIGGER_DATA triggerNow;
+  PERIOD_DATA periodNow;
   LIFETIME_RESULT result;
 #ifdef USE_RUNCONTROL
   unsigned long dummyFlags;
@@ -519,9 +529,16 @@ int main(int argc, char **argv) {
   signal(SIGQUIT, sigint_interrupt_handler);
 #endif
 
-  /* Non-preemptive callbacks: CA callbacks run only inside ca_pend_event/ca_pend_io,
-     so the trigger and period data need no locking. */
-  if (ca_context_create(ca_disable_preemptive_callback) != ECA_NORMAL) {
+  /* A trigger event can arrive late if the IOC or the network is slow. */
+  maximumTriggerDelay = pendIOTime + 10;
+
+  /* Run control needs preemptive callbacks: it uses a CA context of its own in this thread,
+     and the CA library returns only contexts with preemptive callbacks to the thread. */
+  if (!(dataMutex = epicsMutexCreate())) {
+    fprintf(stderr, "Unable to create a mutex\n");
+    return 1;
+  }
+  if (ca_context_create(ca_enable_preemptive_callback) != ECA_NORMAL) {
     fprintf(stderr, "Unable to initiate channel access context\n");
     return 1;
   }
@@ -673,12 +690,17 @@ int main(int argc, char **argv) {
     return 1;
   }
   ca_pend_event(0.5);
-  if (!period.valid || !trigger.initialized) {
+  epicsMutexLock(dataMutex);
+  trigger.reconnected = 0; /* this was the initial connection */
+  triggerNow = trigger;
+  periodNow = period;
+  epicsMutexUnlock(dataMutex);
+  if (!periodNow.valid || !triggerNow.initialized) {
     fprintf(stderr, "Error: no initial values received for trigger or period PV\n");
     return 1;
   }
   if (verbose)
-    fprintf(stderr, "Injection period: %g s, trigger count: %.0f\n", period.value, trigger.count);
+    fprintf(stderr, "Injection period: %g s, trigger count: %.0f\n", periodNow.value, triggerNow.count);
 
   if (outputFile)
     setupOutputFile(&SDDSout, outputFile, unitsOption[unitsCode], &startTime, &startHour, &startDay, &extra,
@@ -686,7 +708,6 @@ int main(int argc, char **argv) {
   if (diagnosticFile)
     setupDiagnosticFile(&SDDSdiag, diagnosticFile, unitsOption[unitsCode]);
 
-  trigger.reconnected = 0; /* this was the initial connection */
   fitStartTime = lastUpdateTime = lastPingTime = nextSampleTime = relativeTimeNow();
 
   while (!sigint) {
@@ -711,26 +732,25 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    if (trigger.reconnected) {
+    takeTriggerAndPeriod(&triggerNow, &periodNow);
+    if (triggerNow.reconnected) {
       /* Injections may have been missed while the trigger PV was disconnected, so a fit
          must not include data from before it reconnected. */
-      trigger.reconnected = 0;
-      fitStartTime = trigger.reconnectTime + holdoff;
-      lastUpdateTime = trigger.reconnectTime;
+      fitStartTime = triggerNow.reconnectTime + holdoff;
+      lastUpdateTime = triggerNow.reconnectTime;
       discardSamplesBefore(bpm, nBPMs, fitStartTime);
       discardSamplesBefore(other, nOther, fitStartTime);
     }
 
     injection = 0;
-    if (trigger.pending) {
+    if (triggerNow.pending) {
       /* Injection: fit data from the end of the last holdoff to just before this injection */
       injection = 1;
-      tInjFirst = trigger.firstTime;
-      tInjLast = trigger.lastTime;
-      injectionCount = trigger.count;
-      if (verbose && trigger.pending > 1)
-        fprintf(stderr, "Warning: %ld injections seen since last update\n", trigger.pending);
-      trigger.pending = 0;
+      tInjFirst = triggerNow.firstTime;
+      tInjLast = triggerNow.lastTime;
+      injectionCount = triggerNow.count;
+      if (verbose && triggerNow.pending > 1)
+        fprintf(stderr, "Warning: %ld injections seen since last update\n", triggerNow.pending);
       tFitStart = fitStartTime;
       tFitEnd = tInjFirst - guard;
       computeChannelStatistics(other, nOther, tFitStart, tFitEnd);
@@ -747,12 +767,12 @@ int main(int argc, char **argv) {
       discardSamplesBefore(bpm, nBPMs, fitStartTime);
       discardSamplesBefore(other, nOther, fitStartTime);
       lastUpdateTime = relativeTimeNow();
-    } else if (!trigger.initialized) {
+    } else if (!triggerNow.initialized) {
       /* The trigger PV is disconnected, so data could span an injection: no update */
       injection = -2;
-    } else if (period.valid && period.value > 0 && now - lastUpdateTime >= period.value * (1 + lateFraction)) {
+    } else if (periodNow.valid && periodNow.value > 0 && now - lastUpdateTime >= periodNow.value * (1 + lateFraction)) {
       /* No injection when expected: update from data accumulated since the last injection */
-      injectionCount = trigger.count;
+      injectionCount = triggerNow.count;
       if (fitStartTime < now - maximumFitInterval)
         fitStartTime = now - maximumFitInterval;
       tFitStart = fitStartTime;
@@ -792,7 +812,7 @@ int main(int argc, char **argv) {
         double updateTime = getTimeInSecs();
         if (outputFile)
           writeOutputRow(&SDDSout, step - 1, updateTime, startTime, startHour, startDay, &result,
-                         injection, injectionCount, period.value, caErrors, &extra, other, nOther);
+                         injection, injectionCount, periodNow.value, caErrors, &extra, other, nOther);
         if (diagnosticFile)
           writeDiagnosticPage(&SDDSdiag, step - 1, updateTime, &result, injection, injectionCount);
         updates++;
@@ -800,7 +820,7 @@ int main(int argc, char **argv) {
       caErrors = 0;
     }
 
-    /* Wait for the next sample time, processing CA callbacks meanwhile */
+    /* Wait for the next sample time */
     waitTime = nextSampleTime - relativeTimeNow();
     if (waitTime < 0.001)
       waitTime = 0.001;
@@ -813,6 +833,8 @@ int main(int argc, char **argv) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
   if (diagnosticFile && !SDDS_Terminate(&SDDSdiag))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+  /* A late reply could still be written to the readings, so close the connections first. */
+  rc_interrupt_handler();
   for (j = 0; j < nBPMs; j++) {
     free(bpm[j].t);
     free(bpm[j].S);
@@ -889,7 +911,9 @@ void lifetimeExceptionHandler(struct exception_handler_args args) {
  */
 void triggerConnectionHandler(struct connection_handler_args args) {
   if (args.op == CA_OP_CONN_DOWN) {
+    epicsMutexLock(dataMutex);
     trigger.initialized = 0;
+    epicsMutexUnlock(dataMutex);
     fprintf(stderr, "Warning: trigger PV %s disconnected; no lifetime updates until it reconnects\n", trigger.PV);
   } else
     fprintf(stderr, "Trigger PV %s reconnected\n", trigger.PV);
@@ -899,32 +923,44 @@ void triggerConnectionHandler(struct connection_handler_args args) {
  * @brief CA callback for the injection trigger-count PV.
  *
  * The first callback after connecting delivers the initial value and is not an
- * injection.  Subsequent callbacks record the time of the injection.
+ * injection.  Subsequent callbacks record the time of the injection.  If the IOC
+ * timestamp can't be right, the local time is used: otherwise the next fit could
+ * start before the injection.
  */
 void triggerEventHandler(struct event_handler_args event) {
   struct dbr_time_double *data;
-  double t;
+  double t, tLocal;
   if (event.status != ECA_NORMAL || !event.dbr) {
     fprintf(stderr, "Warning: error in callback for %s\n", trigger.PV);
     return;
   }
   data = (struct dbr_time_double *)event.dbr;
+  tLocal = relativeTimeNow();
+  epicsMutexLock(dataMutex);
   trigger.count = data->value;
   if (!trigger.initialized) {
     trigger.initialized = 1;
     trigger.reconnected = 1;
-    trigger.reconnectTime = relativeTimeNow();
+    trigger.reconnectTime = tLocal;
     trigger.pending = 0;
+    epicsMutexUnlock(dataMutex);
     return;
   }
   if (useLocalTimeStamps || data->stamp.secPastEpoch == 0)
-    t = relativeTimeNow();
-  else
+    t = tLocal;
+  else {
     t = stampToRelativeTime(&data->stamp);
+    if (fabs(t - tLocal) > maximumTriggerDelay) {
+      fprintf(stderr, "Warning: the timestamp of %s differs by %.1f s from the local clock; using the local time for this injection\n",
+              trigger.PV, t - tLocal);
+      t = tLocal;
+    }
+  }
   if (!trigger.pending)
     trigger.firstTime = t;
   trigger.lastTime = t;
   trigger.pending++;
+  epicsMutexUnlock(dataMutex);
 }
 
 /**
@@ -935,8 +971,25 @@ void periodEventHandler(struct event_handler_args event) {
     fprintf(stderr, "Warning: error in callback for %s\n", period.PV);
     return;
   }
+  epicsMutexLock(dataMutex);
   period.value = *((double *)event.dbr);
   period.valid = 1;
+  epicsMutexUnlock(dataMutex);
+}
+
+/**
+ * @brief Copies the trigger and period data, and marks the events of the trigger PV as processed.
+ *
+ * @param triggerNow Returns the trigger data with the events since the last call.
+ * @param periodNow  Returns the injection period.
+ */
+void takeTriggerAndPeriod(TRIGGER_DATA *triggerNow, PERIOD_DATA *periodNow) {
+  epicsMutexLock(dataMutex);
+  *triggerNow = trigger;
+  *periodNow = period;
+  trigger.reconnected = 0;
+  trigger.pending = 0;
+  epicsMutexUnlock(dataMutex);
 }
 
 /**
@@ -951,6 +1004,40 @@ void addSample(BPM_DATA *bpm, double t, double S) {
   bpm->t[bpm->nSamples] = t;
   bpm->S[bpm->nSamples] = S;
   bpm->nSamples++;
+}
+
+/**
+ * @brief Keeps the samples of a BPM in order of time when its clock went back.
+ *
+ * The fits need samples that are sorted by time.  If the new sample is dated before
+ * the last one, one of the two has a wrong timestamp.  The one that agrees better with
+ * the local clock is kept: either the new sample is refused, or the samples that are
+ * dated later are removed.
+ *
+ * @param bpm    Buffer of the BPM.
+ * @param t      Time of the new sample.
+ * @param tLocal Local time of the new sample.
+ * @return 1 if the new sample can be added, 0 if it must be ignored.
+ */
+long orderSamples(BPM_DATA *bpm, double t, double tLocal) {
+  double tLast;
+  long accept = 1;
+  if (bpm->nSamples == 0 || (tLast = bpm->t[bpm->nSamples - 1]) <= t) {
+    bpm->stampWarning = 0;
+    return 1;
+  }
+  if (tLast - t > 1 && !bpm->stampWarning) {
+    bpm->stampWarning = 1;
+    fprintf(stderr, "Warning: the timestamps of %s went back by %.1f s; samples that can't be dated are ignored\n",
+            bpm->PV, tLast - t);
+  }
+  while (accept && bpm->nSamples > 0 && (tLast = bpm->t[bpm->nSamples - 1]) > t) {
+    if (fabs(tLast - tLocal) <= fabs(t - tLocal))
+      accept = 0;
+    else
+      bpm->nSamples--;
+  }
+  return accept;
 }
 
 /**
@@ -980,7 +1067,7 @@ void discardSamplesBefore(BPM_DATA *bpm, long nBPMs, double tStart) {
  * other PVs (everyReading=1), every reading is stored with the local time and
  * multiplied by the channel's scale factor, so that statistics are weighted by
  * time even for PVs that update only on change.  Readings in INVALID alarm are
- * never stored.
+ * never stored, nor those that orderSamples() refuses because of their timestamps.
  *
  * @return Number of channels for which a new sample was stored.
  */
@@ -1029,6 +1116,8 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
       bpm[j].lastStamp = bpm[j].reading.stamp;
       t = stampToRelativeTime(&bpm[j].reading.stamp);
     }
+    if (!orderSamples(bpm + j, t, tLocal))
+      continue;
     addSample(bpm + j, t, bpm[j].reading.value);
     nNew++;
   }

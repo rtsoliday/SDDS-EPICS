@@ -225,7 +225,10 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
   \item {\tt -average=<number>|PVname=<name>[,interval=<seconds>]} ---  number of readbacks to average before making a correction.
                Default interval is one second. Units of the specified
                interval is seconds. The total time for averaging will
-               not add to the time between corrections.
+               not add to the time between corrections. If the value of the PV
+               goes below 0.5 during a run, the program prints a warning and
+               keeps the last valid number. If the averaging no longer fits in
+               the time between corrections, the program prints a message and ends.
   \item {\tt -testValues=<filename>} --- sdds format file containing minimum and maximum values
                of PV's specifying a range outside of which the feedback
                is temporarily suspended. Column names are ControlName,

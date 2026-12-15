@@ -1,6 +1,6 @@
 \begin{sddsprog}{cavput}
 \item \textbf{description:}
-    cavput sends values to EPICS process variables using Channel Access or PVAccess. It supports vector puts, delta mode, ramping, and numerical or char array data modes, making it useful for scripting accelerator operations. If an integer PV cannot hold its value, for example because it is too large or NaN, the program reports an error and sends nothing.
+    cavput sends values to EPICS process variables using Channel Access or PVAccess. It supports vector puts, delta mode, ramping, and numerical or char array data modes, making it useful for scripting accelerator operations. If an integer PV cannot hold its value, for example because it is too large or NaN, the program reports an error and sends nothing. If a PV refuses its value or does not answer after the value was sent, the program names the PV and ends with exit status 1, but the other PVs may have been set. A refusal behind a Channel Access gateway may not be noticed.
 \item \textbf{examples:}
     Set all storage ring quadrupoles to zero.
     \begin{verbatim}

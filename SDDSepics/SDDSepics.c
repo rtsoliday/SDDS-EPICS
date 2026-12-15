@@ -2203,7 +2203,7 @@ void doRampPVs(long steps, double pause, short verbose, double pendIOtime) {
     }
   }
   if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
-    fprintf(stderr, "Error: unable to get value for %s for ramping\n", PVToRamp[i]);
+    fprintf(stderr, "Error: unable to get the values of all PVs for ramping\n");
     exit(1);
   }
   for (i = 0; i < PVsToRamp; i++) {
@@ -2233,7 +2233,7 @@ void doRampPVs(long steps, double pause, short verbose, double pendIOtime) {
       }
     }
     if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
-      fprintf(stderr, "Error: unable to put value for %s for ramping\n", PVToRamp[i]);
+      fprintf(stderr, "Error: unable to put the values of all PVs for ramping\n");
       exit(1);
     }
     if (pause > 0) {
@@ -2243,7 +2243,8 @@ void doRampPVs(long steps, double pause, short verbose, double pendIOtime) {
       ca_poll();
     }
 
-    if (step < steps - 1)
+    /* The last values are the exact targets, not the sum of rounded steps */
+    if (step < steps - 2)
       for (i = 0; i < PVsToRamp; i++)
         RampPVFrom[i] += RampPVStep[i];
     else
@@ -2268,7 +2269,7 @@ void showRampPVs(FILE *fp, double pendIOtime) {
     }
   }
   if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
-    fprintf(stderr, "Error: unable to get value for %s for ramping\n", PVToRamp[i]);
+    fprintf(stderr, "Error: unable to get the values of all PVs for ramping\n");
     exit(1);
   }
   for (i = 0; i < PVsToRamp; i++)

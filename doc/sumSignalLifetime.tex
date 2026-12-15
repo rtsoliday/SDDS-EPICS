@@ -9,7 +9,9 @@
 
   Each contributing BPM must have a valid current reading and at least one
   usable sample since the previous update check. Repeated IOC timestamps
-  and readings with INVALID severity do not provide new data. If too few
+  and readings with INVALID severity do not provide new data. If the
+  timestamps of a BPM go back, the samples that agree less with the local
+  clock are ignored. If too few
   BPMs qualify, the program skips the log row, diagnostic page and lifetime
   PV write. The previous PV value can remain visible. Check its timestamp
   before treating it as a current result.
@@ -74,10 +76,16 @@ usage: sumSignalLifetime <inputFile> [<outputFile>]
     \verb|-erase| allows existing output and diagnostic files to be overwritten.
   \item \verb|-localTimeStamps| uses the local clock for samples and injections.
     Each valid poll then counts as new even if the IOC timestamp is unchanged.
+    Without this option, the local clock is used only for an injection whose
+    IOC timestamp is missing, or differs from the local clock by more than
+    10 s plus \verb|-pendIOTime|. The clocks should therefore agree.
   \item \verb|-pendIOTime| sets the Channel Access timeout (default 10 s).
     \verb|-verbose| prints fit details and explains skipped updates.
   \item \verb|-runControlPV| supplies a run control PV and optional ping
-    timeout. \verb|-runControlDescription| supplies the description.
+    timeout. \verb|-runControlDescription| supplies the description. The program
+    pings the run control record every 2 s, and ends if the record requests an
+    abort or has timed out. If the record cannot be reached, the program prints
+    a message at each ping and goes on measuring.
   \end{itemize}
 \item \textbf{files:}
   The input SDDS file requires \verb|ControlName|. Optional columns are

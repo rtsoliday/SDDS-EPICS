@@ -104,6 +104,8 @@
 #include "SDDS.h"
 #include "SDDSepics.h"
 /*#include "SDDSepics.h"*/
+#include <ctype.h>
+#include <math.h>
 #include <time.h>
 #include <sys/timeb.h>
 #include <cadef.h>
@@ -180,6 +182,8 @@ their values may be specified explicitly on the command line.\n\
 controlname       defines a PV name and the values to be alternated.\n\
                   If only one value is given, then the second value\n\
                   is given by the current value.\n\
+                  A value may be a number, or text for a string PV\n\
+                  or the label of a state.\n\
 interval          interval1 and interval2 are the durations of\n\
                   PV value sets 1 and 2, respectively.\n\
                   If interval2 isn't present, then interval2=interval1.\n\
@@ -213,6 +217,7 @@ typedef struct
 #define PV_VALUE_NUMERICAL 1
   int type;
   PV_VALUE_UNION value;
+  char *text; /* the value as it was given; NULL if it was read from a numerical PV */
 } PV_STUFF;
 
 typedef struct
@@ -237,12 +242,16 @@ PV_STUFF *InitialValue;
 long Snap1Rows, Snap2Rows;
 long controlNames;
 volatile int sigint = 0;
+/* nonzero while the PVs must be returned to InitialValue at exit */
+static volatile int restoreNeeded = 0;
 
 void LinkDevices(char **device_name, chid **PVchid, long number, double pendIOtime);
 long ReadDevices(char **device_name, chid **PVchid,
                  PV_STUFF *value, long number, double pendIOtime);
 long SetDevices(char **device_name, chid **PVchid,
                 PV_STUFF *value, long number, double pendIOtime, long resend);
+void parseValue(PV_STUFF *value, char *text);
+long checkValues(char **deviceName, chid *PVchid, PV_STUFF *value, long n, double pendIOtime);
 
 int main(int argc, char **argv) {
   SCANNED_ARG *s_arg;
@@ -266,7 +275,7 @@ int main(int argc, char **argv) {
   long verbose, warning;
   long finalSet;
   char *finalSetString;
-  long singleShot = 0, resend = 0;
+  long singleShot = 0, resend = 0, caErrors;
   char ans[ANSWER_LENGTH];
 
   Snap1Value = Snap2Value = NULL;
@@ -324,27 +333,12 @@ int main(int argc, char **argv) {
         controlNameDefs[controlNames].PV_name = s_arg[i_arg].list[1];
         if (s_arg[i_arg].n_items == 3) {
           controlNameDefs[controlNames].set1 = (PV_STUFF *)malloc(sizeof(PV_STUFF));
-          if (get_double(&controlNameDefs[controlNames].set1->value.numerical, s_arg[i_arg].list[2])) {
-            controlNameDefs[controlNames].set1->type = PV_VALUE_NUMERICAL;
-          } else {
-            controlNameDefs[controlNames].set1->type = PV_VALUE_STRING;
-            controlNameDefs[controlNames].set1->value.string = s_arg[i_arg].list[2];
-          }
+          parseValue(controlNameDefs[controlNames].set1, s_arg[i_arg].list[2]);
         } else if (s_arg[i_arg].n_items == 4) {
           controlNameDefs[controlNames].set1 = (PV_STUFF *)malloc(sizeof(PV_STUFF));
           controlNameDefs[controlNames].set2 = (PV_STUFF *)malloc(sizeof(PV_STUFF));
-          if (get_double(&controlNameDefs[controlNames].set1->value.numerical, s_arg[i_arg].list[2])) {
-            controlNameDefs[controlNames].set1->type = PV_VALUE_NUMERICAL;
-          } else {
-            controlNameDefs[controlNames].set1->type = PV_VALUE_STRING;
-            controlNameDefs[controlNames].set1->value.string = s_arg[i_arg].list[2];
-          }
-          if (get_double(&controlNameDefs[controlNames].set2->value.numerical, s_arg[i_arg].list[3])) {
-            controlNameDefs[controlNames].set2->type = PV_VALUE_NUMERICAL;
-          } else {
-            controlNameDefs[controlNames].set2->type = PV_VALUE_STRING;
-            controlNameDefs[controlNames].set2->value.string = s_arg[i_arg].list[3];
-          }
+          parseValue(controlNameDefs[controlNames].set1, s_arg[i_arg].list[2]);
+          parseValue(controlNameDefs[controlNames].set2, s_arg[i_arg].list[3]);
         }
         controlNames++;
         break;
@@ -489,14 +483,8 @@ int main(int argc, char **argv) {
     Snap1ValueString = (char **)SDDS_GetColumn(&Snapshot1Table, "ValueString");
     SDDS_Terminate(&Snapshot1Table);
     Snap1Value = (PV_STUFF *)malloc(Snap1Rows * sizeof(PV_STUFF));
-    for (i = 0; i < Snap1Rows; i++) {
-      if (get_double(&Snap1Value[i].value.numerical, Snap1ValueString[i])) {
-        Snap1Value[i].type = PV_VALUE_NUMERICAL;
-      } else {
-        Snap1Value[i].value.string = Snap1ValueString[i];
-        Snap1Value[i].type = PV_VALUE_STRING;
-      }
-    }
+    for (i = 0; i < Snap1Rows; i++)
+      parseValue(Snap1Value + i, Snap1ValueString[i]);
     SDDS_PrintErrors(stdout, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
 
@@ -511,14 +499,8 @@ int main(int argc, char **argv) {
     Snap2ValueString = (char **)SDDS_GetColumn(&Snapshot2Table, "ValueString");
     SDDS_Terminate(&Snapshot2Table);
     Snap2Value = (PV_STUFF *)malloc(Snap2Rows * sizeof(PV_STUFF));
-    for (i = 0; i < Snap2Rows; i++) {
-      if (get_double(&Snap2Value[i].value.numerical, Snap2ValueString[i])) {
-        Snap2Value[i].type = PV_VALUE_NUMERICAL;
-      } else {
-        Snap2Value[i].value.string = Snap2ValueString[i];
-        Snap2Value[i].type = PV_VALUE_STRING;
-      }
-    }
+    for (i = 0; i < Snap2Rows; i++)
+      parseValue(Snap2Value + i, Snap2ValueString[i]);
     SDDS_PrintErrors(stdout, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
   if (SnapshotFile1 && !SnapshotFile2) {
@@ -572,8 +554,11 @@ int main(int argc, char **argv) {
 
   /* initial values are read for PV's corresponding to snapshot file 1 plus PV's in the command line */
   InitialValue = (PV_STUFF *)malloc((Snap1Rows + controlNames) * sizeof(PV_STUFF));
-  ReadDevices(Snap1ControlName, &Snap1CHID,
-              InitialValue, (Snap1Rows + controlNames), pendIOtime);
+  if (ReadDevices(Snap1ControlName, &Snap1CHID,
+                  InitialValue, (Snap1Rows + controlNames), pendIOtime)) {
+    fprintf(stderr, "Error: unable to read all original values, so no PV is changed.\n");
+    return (1);
+  }
   if (verbose) {
     for (i = 0; i < (Snap1Rows + controlNames); i++) {
       fprintf(stderr, "%s: InitialValue[i].type: %d  ", Snap1ControlName[i], InitialValue[i].type);
@@ -607,7 +592,7 @@ int main(int argc, char **argv) {
       if (controlNameDefs[i].set2)
         Snap2Value[Snap2Rows + i] = *controlNameDefs[i].set2;
       else
-        Snap2Value[Snap2Rows + i] = InitialValue[Snap2Rows + i];
+        Snap2Value[Snap2Rows + i] = InitialValue[Snap1Rows + i];
     }
   }
 
@@ -627,6 +612,12 @@ int main(int argc, char **argv) {
       else if (Snap2Value[i].type == PV_VALUE_STRING)
         fprintf(stderr, "Snap2Value[i].value.string: %s\n", Snap2Value[i].value.string);
     }
+  }
+
+  if (checkValues(Snap1ControlName, Snap1CHID, Snap1Value, (Snap1Rows + controlNames), pendIOtime) +
+      checkValues(Snap2ControlName, Snap2CHID, Snap2Value, (Snap2Rows + controlNames), pendIOtime)) {
+    fprintf(stderr, "Error: some values can't be sent, so no PV is changed.\n");
+    return (1);
   }
 
   getTimeBreakdown(&startTime, NULL, NULL, NULL, NULL, NULL, NULL);
@@ -651,6 +642,7 @@ int main(int argc, char **argv) {
       elapsedTime = (epochTime = getTimeInSecs()) - startTime;
       fprintf(stderr, "Setting device(s) to first set of values at %f seconds.\n", elapsedTime);
     }
+    restoreNeeded = 1;
     SetDevices(Snap1ControlName, &Snap1CHID, Snap1Value, (Snap1Rows + controlNames), pendIOtime, resend);
     if (!singleShot) {
       oag_ca_pend_event(Interval1, &sigint);
@@ -686,16 +678,21 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Setting device(s) to set of final values at %f seconds.\n", elapsedTime);
   }
   switch (finalSet) {
-  case FINALSET_ORIGINAL:
-    SetDevices(Snap1ControlName, &Snap1CHID, InitialValue, (Snap1Rows + controlNames), pendIOtime, 0);
-    break;
   case FINALSET_FIRST:
-    SetDevices(Snap1ControlName, &Snap1CHID, Snap1Value, (Snap1Rows + controlNames), pendIOtime, 0);
+    caErrors = SetDevices(Snap1ControlName, &Snap1CHID, Snap1Value, (Snap1Rows + controlNames), pendIOtime, 0);
     break;
   case FINALSET_SECOND:
-    SetDevices(Snap2ControlName, &Snap2CHID, Snap2Value, (Snap2Rows + controlNames), pendIOtime, 0);
+    caErrors = SetDevices(Snap2ControlName, &Snap2CHID, Snap2Value, (Snap2Rows + controlNames), pendIOtime, 0);
+    break;
+  default:
+    caErrors = SetDevices(Snap1ControlName, &Snap1CHID, InitialValue, (Snap1Rows + controlNames), pendIOtime, 0);
     break;
   }
+  if (caErrors) {
+    fprintf(stderr, "Error: unable to set all final values; returning to the original values.\n");
+    return (1);
+  }
+  restoreNeeded = 0;
 
   free_scanargs(&s_arg, argc);
   return 0;
@@ -727,6 +724,82 @@ void LinkDevices(char **deviceName, chid **PVchid, long n, double pendIOtime) {
   }
 }
 
+/**
+ * @brief Stores a value that was given as text.
+ *
+ * It is a number only if the whole text is one, apart from surrounding blanks.
+ *
+ * @param value The value to fill in. It keeps a pointer to the text.
+ * @param text  The text from the command line or a snapshot file.
+ */
+void parseValue(PV_STUFF *value, char *text) {
+  char *end;
+  value->text = text ? text : "";
+  value->type = PV_VALUE_NUMERICAL;
+  value->value.numerical = strtod(value->text, &end);
+  if (end != value->text) {
+    while (isspace((unsigned char)*end))
+      end++;
+    if (*end == 0 && isfinite(value->value.numerical))
+      return;
+  }
+  value->type = PV_VALUE_STRING;
+  value->value.string = value->text;
+}
+
+/**
+ * @brief Checks that each value can be sent to its PV, and selects text or number.
+ *
+ * A string PV gets the text exactly as it was given.  For a PV with states, text must be
+ * one of the labels.  Other PVs need a number.
+ *
+ * @param deviceName Names of the PVs.
+ * @param PVchid     Connected channels.
+ * @param value      Values. Their type is changed to PV_VALUE_STRING for string PVs.
+ * @param n          Number of PVs.
+ * @param pendIOtime Timeout for reading the labels.
+ * @return Number of values that can't be sent.
+ */
+long checkValues(char **deviceName, chid *PVchid, PV_STUFF *value, long n, double pendIOtime) {
+  long i, j, errors = 0;
+  static struct dbr_gr_enum labels; /* static, because a late reply can arrive after the end of this function */
+  for (i = 0; i < n; i++) {
+    if (ca_field_type(PVchid[i]) == DBF_STRING && value[i].text) {
+      value[i].type = PV_VALUE_STRING;
+      value[i].value.string = value[i].text;
+    }
+    if (value[i].type != PV_VALUE_STRING)
+      continue;
+    if (strlen(value[i].value.string) >= MAX_STRING_SIZE) {
+      fprintf(stderr, "Error: the value \"%s\" for %s is longer than %d characters.\n",
+              value[i].value.string, deviceName[i], MAX_STRING_SIZE - 1);
+      errors++;
+    } else if (ca_field_type(PVchid[i]) == DBF_ENUM) {
+      if (ca_get(DBR_GR_ENUM, PVchid[i], &labels) != ECA_NORMAL || ca_pend_io(pendIOtime) != ECA_NORMAL) {
+        fprintf(stderr, "Error: unable to read the state labels of %s.\n", deviceName[i]);
+        errors++;
+        continue;
+      }
+      for (j = 0; j < labels.no_str; j++)
+        if (strncmp(labels.strs[j], value[i].value.string, MAX_ENUM_STRING_SIZE) == 0)
+          break;
+      if (j == labels.no_str) {
+        fprintf(stderr, "Error: \"%s\" is not a state of %s.\n", value[i].value.string, deviceName[i]);
+        errors++;
+      }
+    } else if (ca_field_type(PVchid[i]) != DBF_STRING) {
+      fprintf(stderr, "Error: the value \"%s\" for %s is not a number.\n", value[i].value.string, deviceName[i]);
+      errors++;
+    }
+  }
+  return errors;
+}
+
+/**
+ * @brief Reads the present values: text from string PVs, numbers from all others.
+ *
+ * @return 0 if all values were read.
+ */
 long ReadDevices(char **deviceName, chid **PVchid, PV_STUFF *value, long n, double pendIOtime) {
   long i, caErrors, groupStarted;
 
@@ -741,13 +814,18 @@ long ReadDevices(char **deviceName, chid **PVchid, PV_STUFF *value, long n, doub
   for (i = 0; i < n; i++) {
 #if !defined(NO_EPICS)
     value[i].type = PV_VALUE_NUMERICAL;
-    if (ca_state((*PVchid)[i]) == cs_conn) {
-      if (ca_get(DBR_DOUBLE, (*PVchid)[i], &value[i].value.numerical) != ECA_NORMAL) {
-        value[i].value.numerical = 0;
+    value[i].value.numerical = 0;
+    value[i].text = NULL;
+    if (ca_state((*PVchid)[i]) == cs_conn && ca_field_type((*PVchid)[i]) == DBF_STRING) {
+      value[i].type = PV_VALUE_STRING;
+      value[i].value.string = value[i].text = (char *)calloc(MAX_STRING_SIZE + 1, sizeof(char));
+      if (ca_get(DBR_STRING, (*PVchid)[i], value[i].text) != ECA_NORMAL) {
+        fprintf(stderr, "Error: unable to read %s.\n", deviceName[i]);
         caErrors++;
       }
-    } else {
-      value[i].value.numerical = 0;
+    } else if (ca_state((*PVchid)[i]) != cs_conn ||
+               ca_get(DBR_DOUBLE, (*PVchid)[i], &value[i].value.numerical) != ECA_NORMAL) {
+      fprintf(stderr, "Error: unable to read %s.\n", deviceName[i]);
       caErrors++;
     }
   }
@@ -759,6 +837,7 @@ long ReadDevices(char **deviceName, chid **PVchid, PV_STUFF *value, long n, doub
 
 long SetDevices(char **deviceName, chid **PVchid, PV_STUFF *value, long n, double pendIOtime, long resend) {
   long i, caErrors, groupStarted, loops = 1, j;
+  char text[MAX_STRING_SIZE];
 
   caErrors = groupStarted = 0;
   if (!deviceName || !n)
@@ -779,7 +858,10 @@ long SetDevices(char **deviceName, chid **PVchid, PV_STUFF *value, long n, doubl
             caErrors++;
           }
         } else if (value[i].type == PV_VALUE_STRING) {
-          if (ca_put(DBR_STRING, (*PVchid)[i], &value[i].value.string) != ECA_NORMAL) {
+          /* Channel Access sends MAX_STRING_SIZE bytes */
+          memset(text, 0, sizeof(text));
+          strncpy(text, value[i].value.string, sizeof(text) - 1);
+          if (ca_put(DBR_STRING, (*PVchid)[i], text) != ECA_NORMAL) {
             fprintf(stderr, "Error: unable to put value for %s.\n", deviceName[i]);
             caErrors++;
           }
@@ -816,6 +898,11 @@ void sigint_interrupt_handler(int sig) {
 #endif
 }
 
+/**
+ * @brief Exit handler: returns the PVs to their original values after an abnormal end.
+ *
+ * After a normal end the PVs already have the values that -finalSet selected.
+ */
 void rc_interrupt_handler(void) {
   int ca = 1;
   signal(SIGINT, dummy_interrupt_handler);
@@ -830,8 +917,9 @@ void rc_interrupt_handler(void) {
     ca_attach_context(ca_current_context());
 #endif
   if (ca) {
-    SetDevices(Snap1ControlName, &Snap1CHID,
-               InitialValue, (Snap1Rows + controlNames), 10.0, 0);
+    if (restoreNeeded)
+      SetDevices(Snap1ControlName, &Snap1CHID,
+                 InitialValue, (Snap1Rows + controlNames), 10.0, 0);
     ca_task_exit();
   }
 }

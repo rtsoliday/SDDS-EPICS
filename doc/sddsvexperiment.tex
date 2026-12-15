@@ -302,7 +302,8 @@ have default values in general are string variables.
       associated with the process variable cannot reliably make steps
       as large as those that might be defined with
       {\verb+initial_value+}, {\verb+final_value+}, and
-      {\verb+index_limit+}.
+      {\verb+index_limit+}. The first value of a scan is set directly,
+      without substeps; {\verb+ramp_steps+} sets how the PV gets there.
 
     \item {\verb+substep_pause+} --- Optional. Number of seconds to
       pause after the variable change of each substeps.

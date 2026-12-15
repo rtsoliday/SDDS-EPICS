@@ -47,7 +47,8 @@ Advanced Photon Source.
   unsigned and 64-bit integer waveforms correctly, and refuse values that the
   PV or Channel Access cannot represent.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) keeps running when an IOC is
-  lost, and makes no updates until the trigger PV is back.
+  lost, and makes no updates until the trigger PV is back. It ignores samples
+  with a wrong IOC time, which could crash it or give a wrong lifetime.
 - [`sddscasr`](doc/sddscasr.tex) and
   [`sddspvasaverestore`](doc/sddspvasaverestore.tex) skip snapshot rows that
   hold no saved value, instead of writing `_NoConnection_` to the PV. `-unique`
@@ -138,6 +139,33 @@ Advanced Photon Source.
   writes every image. Previously each page had the first image of the group.
 - `BPS16monitor` treats a disconnected PV as a channel access error. Previously
   it wrote the last waveform again as new data.
+- [`cavput`](doc/cavput.tex), [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex)
+  and [`sddspvasaverestore`](doc/sddspvasaverestore.tex) notice if a PV refuses
+  a value that is sent with Channel Access. They name the PV and end with exit
+  status 1. Previously they reported success. `sddspvasaverestore` restores the
+  other PVs first, and its daemon goes on. Run control records are checked in the
+  same way. A refusal behind a Channel Access gateway may not be noticed.
+- `sddscontrollaw` and `sddspvacontrollaw` with `-average=PVname=<name>` keep the
+  last valid number of readings if the PV goes below 0.5. Previously they read
+  nothing and used 0 as the readback. The time between corrections stays at
+  `-interval`; previously each step made it longer by the averaging time. They
+  end if the PV asks for more readings than fit in the interval.
+- [`sumSignalLifetime`](doc/sumSignalLifetime.tex) works with `-runControlPV`.
+  Previously it pinged the run control record, but never calculated a lifetime.
+- [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex) can wait for more than 5 s
+  without `-runControlPV`. Previously it stopped with a run control error.
+- [`sddsoptimize`](doc/sddsoptimize.tex) `-restartFile` writes knob values
+  relative to the present values of the PVs, and shifts the knob limits to match.
+  Previously the next run applied the best knob value a second time. Do not use
+  restart files with knobs that were written by older versions.
+- [`toggle`](doc/toggle.tex) leaves the PVs at the values that `-finalSet`
+  selects. Previously it always returned to the original values. It sends text to
+  string PVs and state labels correctly, and changes nothing if a value cannot be
+  sent or an original value cannot be read.
+- [`sddsvexperiment`](doc/sddsvexperiment.tex) with `substeps` no longer starts
+  below the requested range.
+- `sddsexperiment` and `sddsvexperiment` end each ramp exactly at its target.
+  Previously rounding errors remained, and an integer PV could end one too low.
 
 ## Repository layout
 

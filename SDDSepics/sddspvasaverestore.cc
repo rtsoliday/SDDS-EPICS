@@ -179,6 +179,7 @@ RUNCONTROL_PARAM rcParam; /* need to be global because some quantities are used
 #endif
 
 static int SignalEventArrived, NewPVs;
+static int restoreErrors = 0; /* nonzero if a PV refused its value */
 volatile int sigint = 0;
 
 void SignalEventHandler(int i);
@@ -733,7 +734,7 @@ int main(int argc, char **argv) {
 #ifdef DEBUG
   fprintf(stderr, "returning from main routine\n");
 #endif
-  return 0;
+  return restoreErrors ? 1 : 0;
 }
 
 #if !defined(_WIN32)
@@ -2232,8 +2233,15 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
     }
   }
   if (PutPVAValues(pva) == 1) {
+    long refused = 0;
     fprintf(stderr, "ERROR: problem setting PV values\n");
-    exit(1);
+    for (i = 0; i < pva->numPVs; i++)
+      if (pva->pvaData[i].putFailed)
+        refused++;
+    /* The other PVs were set. A daemon continues, and reports the error in the log file. */
+    if (!refused)
+      exit(1);
+    restoreErrors = 1;
   }
   for (i = 0; i < pva->numPVs; i++) {
     if (control_name->valid[i]) {
@@ -2241,6 +2249,10 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
         fprintf(stderr, "Error, no connection for %s\n", control_name->ControlName[i]);
         if (control_name->logFp)
           fprintf(control_name->logFp, "Error, no connection for %s\n", control_name->ControlName[i]);
+        control_name->CAError[i] = 'y';
+      } else if (pva->pvaData[i].putFailed) {
+        if (control_name->logFp)
+          fprintf(control_name->logFp, "Error, %s did not accept its value\n", control_name->ControlName[i]);
         control_name->CAError[i] = 'y';
       } else if (scalarArrayError[i]) {
         control_name->CAError[i] = 'y';

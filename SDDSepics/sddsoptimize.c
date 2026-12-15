@@ -221,7 +221,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
 #include <cadef.h>
@@ -307,7 +309,9 @@ static char *USAGE2 = "       [-runControlDescription={string=<string>|parameter
 -measScript user given script for measuring PVs. Either -measScript or -measFile is given\n\
             for the measurement. \n\
 -restartFile user given filename for writing the optimized values into this file, which \n\
-            could be used for the input of next optimization. \n\
+            could be used for the input of next optimization. The value of a knob is relative to the \n\
+            present values of its PVs, so it is 0 in this file once the PVs have their best values, \n\
+            and the limits of the knob are shifted accordingly. \n\
 -varScript  user given script for setting setpoint PVs. Must take arguments -tagList and\n\
             -valueList. \n\
 -simplex    Give parameters of the simplex optimization. Each start or restart allows \n\
@@ -479,6 +483,7 @@ long getVariablesData(CONTROL_NAME *control, char *inputFile,
                       long knobFiles, char **knobFile);
 long getMeasurementData(READBACK_NAME *readback, char *inputFile, unsigned long mode,
                         short getreadbackUnits, double pendIOTime);
+long writeRestartValues(SDDS_TABLE *restartTable, CONTROL_NAME *control, double *bestValue);
 
 short simplex = 0, rcds = 0;
 double localfunc(double *pValue, long *invalid);
@@ -1248,7 +1253,7 @@ int main(int argc, char **argv) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
   if (restartFile && inputVarFile) {
-    if (SDDS_SetColumnFromDoubles(&restartTable, SDDS_SET_BY_NAME, bestParamValue, control->Variables, "InitialValue") != 1)
+    if (!writeRestartValues(&restartTable, control, bestParamValue))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
     if (!SDDS_UpdatePage(&restartTable, 0) || !SDDS_Terminate(&restartTable))
       SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
@@ -2608,6 +2613,88 @@ void setupOutputFile(SDDS_DATASET *outTable, COMMON_PARAM *param, char *outputFi
   }
   if (!SDDS_WriteLayout(outTable))
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
+}
+
+/**
+ * @brief Makes a shifted limit fit into its column, without widening the limits.
+ *
+ * @param value Limit.
+ * @param type  SDDS type of the column.
+ * @param lower Nonzero for a lower limit, 0 for an upper limit.
+ * @return The limit, rounded towards the allowed range for an integer column.
+ */
+static double limitForColumn(double value, int32_t type, short lower) {
+  double minimum, maximum;
+  switch (type) {
+  case SDDS_SHORT:
+    minimum = SHRT_MIN;
+    maximum = SHRT_MAX;
+    break;
+  case SDDS_USHORT:
+    minimum = 0;
+    maximum = USHRT_MAX;
+    break;
+  case SDDS_LONG:
+    minimum = INT32_MIN;
+    maximum = INT32_MAX;
+    break;
+  case SDDS_ULONG:
+    minimum = 0;
+    maximum = UINT32_MAX;
+    break;
+  default:
+    return value;
+  }
+  /* 1e-9: a whole number must not be changed because of rounding errors */
+  value = lower ? ceil(value - 1e-9) : floor(value + 1e-9);
+  return value < minimum ? minimum : (value > maximum ? maximum : value);
+}
+
+/**
+ * @brief Puts the best values into the restart file.
+ *
+ * A knob is set relative to the present values of its PVs. The PVs already have the part
+ * knob->value of the best value, so that only the rest may be applied by the next run.
+ * The limits are shifted by the same amount, so that the PVs keep their allowed range.
+ *
+ * @param restartTable Table with a copy of the variables file.
+ * @param control      Variables and knobs.
+ * @param bestValue    Best value of each variable.
+ * @return 1 on success, 0 if there was an SDDS error.
+ */
+long writeRestartValues(SDDS_TABLE *restartTable, CONTROL_NAME *control, double *bestValue) {
+  char *limitName[2] = {"LowerLimit", "UpperLimit"};
+  double *value, *limit;
+  long i, j, k;
+  int32_t type;
+
+  if (!(value = malloc(sizeof(*value) * control->Variables)))
+    SDDS_Bomb("memory allocation failure");
+  memcpy(value, bestValue, sizeof(*value) * control->Variables);
+  for (i = 0; i < control->Knobs; i++)
+    value[control->Knob[i].pvIndex] -= control->Knob[i].value;
+  if (SDDS_SetColumnFromDoubles(restartTable, SDDS_SET_BY_NAME, value, control->Variables, "InitialValue") != 1) {
+    free(value);
+    return 0;
+  }
+  free(value);
+  for (j = 0; j < 2 && control->Knobs; j++) {
+    /* the limits of the input file, which RelativeLimit may have narrowed for this run */
+    if (!(limit = SDDS_GetColumnInDoubles(restartTable, limitName[j])))
+      return 0;
+    type = SDDS_GetColumnType(restartTable, SDDS_GetColumnIndex(restartTable, limitName[j]));
+    for (i = 0; i < control->Knobs; i++) {
+      k = control->Knob[i].pvIndex;
+      if (control->Knob[i].value != 0)
+        limit[k] = limitForColumn(limit[k] - control->Knob[i].value, type, j == 0);
+    }
+    if (SDDS_SetColumnFromDoubles(restartTable, SDDS_SET_BY_NAME, limit, control->Variables, limitName[j]) != 1) {
+      free(limit);
+      return 0;
+    }
+    free(limit);
+  }
+  return 1;
 }
 
 long SetKnobValue(KNOB *knob, double pValue) {

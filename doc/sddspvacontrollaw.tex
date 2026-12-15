@@ -8,6 +8,8 @@ Access or PVAccess. Unprefixed PV names use CA; prefix a name with
 input file defines an inverse response matrix: each column names a readback PV and a
 string column lists the actuator PVs. The program adjusts actuators to regulate the
 readbacks to zero or to given offsets, optionally logging data and applying limits.
+The program ends with exit status 1 if an actuator refuses its value or does not
+answer. A refusal behind a Channel Access gateway may not be noticed.
 
 \item \textbf{examples:}
 \begin{verbatim}
@@ -51,7 +53,7 @@ usage: sddspvacontrollaw <inputfile> [-searchPath=<dir-path>] [-actuatorColumn=<
   \item {\tt -interval} --- time between corrections.
   \item {\tt -steps} --- number of correction iterations.
   \item {\tt -updateInterval} --- steps between output file updates.
-  \item {\tt -average} --- number of readback acquisitions to average, optionally with a time interval.
+  \item {\tt -average} --- number of readback acquisitions to average, optionally with a time interval. If the number is given by a PV and its value goes below 0.5 during a run, the program prints a warning and keeps the last valid number. The averaging does not add to the time between corrections. If it no longer fits in that time, the program prints a message and ends.
   \item {\tt -testValues} --- SDDS file giving limits that suspend feedback when readbacks are out of range.
   \item {\tt -deltaLimit} --- maximum change permitted for any actuator.
   \item {\tt -readbackLimit} --- maximum allowed readback error for each PV.

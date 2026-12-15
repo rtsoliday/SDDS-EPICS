@@ -917,13 +917,15 @@ void do_experiment(EXECUTESPEC *Execute, VARIABLE_DATA *VariableData, long Varia
 }
 
 void set_variable_values(COUNTER *counter, long counters, long flags, long allowed_timeout_errors, long counter_rolled_over, double pendIOtime) {
-  long i, j, k, step;
+  long i, j, k, step, firstStep;
   double readback;
 
   for (i = 0; i < counters; i++) {
     if (!counter[i].Variables)
       continue;
-    for (step = 0; step < counter[i].VariableData[0]->VariableSpec.substeps; step++) {
+    /* Go to the first value directly: substeps would start one step below the scanned range */
+    firstStep = counter[i].index == 0 ? counter[i].VariableData[0]->VariableSpec.substeps - 1 : 0;
+    for (step = firstStep; step < counter[i].VariableData[0]->VariableSpec.substeps; step++) {
       for (j = 0; j < counter[i].Variables; j++) {
         if (counter[i].VariableData[j]->valueFromFile) {
           if (counter[i].index >= counter[i].VariableData[j]->valuesFromFile) {
