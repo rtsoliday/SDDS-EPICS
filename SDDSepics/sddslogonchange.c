@@ -437,6 +437,7 @@ unsigned long outputMode = 0;
   #define DEBUGSDDS 1
 */
 int runControlPingWhileSleep(double sleepTime);
+static long finishLogFile(void);
 void interrupt_handler(int sig);
 void sigint_interrupt_handler(int sig);
 void rc_interrupt_handler(void);
@@ -872,8 +873,11 @@ int main(int argc, char **argv) {
 #else
   oag_ca_pend_event(pendEventTime, &sigint);
 #endif
-  if (sigint)
+  if (sigint) {
+    /* interrupted: keep whatever has been logged so far */
+    finishLogFile();
     return (1);
+  }
 
   /* zeroTime is when the clock for this run starts, as opposed to startTime, which is when
    * this run or the run for which this is a continuation opened the output file 
@@ -949,7 +953,7 @@ int main(int argc, char **argv) {
     oag_ca_pend_event(pendEventTime, &sigint);
 #endif
     if (sigint)
-      return (1);
+      break; /* interrupted: fall through to flush and terminate the log file */
 
     if (eventOccurred && !SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
@@ -971,10 +975,29 @@ int main(int argc, char **argv) {
   if (verbose)
     fprintf(stderr, "%ld total events\n", logfileRow);
 
+  finishLogFile();
+  return (sigint ? 1 : 0);
+}
+
+/**
+ * @brief Writes any logged rows not yet written to the output file and terminates the file.
+ *
+ * Used both at normal completion and when the program is interrupted (SIGINT, SIGTERM, SIGQUIT),
+ * so that events buffered since the last periodic update are not lost.
+ *
+ * @return 1 on success, 0 if writing or terminating the file failed.
+ */
+static long finishLogFile(void) {
+  long ok = 1;
+  if (!SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) {
+    SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+    ok = 0;
+  }
   if (!SDDS_Terminate(&logDataset)) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+    ok = 0;
   }
-  return (0);
+  return ok;
 }
 
 void LogUnconnectedEvents(void) {
@@ -2508,7 +2531,7 @@ int runControlPingWhileSleep(double sleepTime) {
     }
     oag_ca_pend_event((MIN(timeLeft, rcParam.pingInterval)), &sigint);
     if (sigint)
-      exit(1);
+      return (RUNCONTROL_OK); /* caller checks sigint, then flushes and terminates the log file */
     timeLeft -= rcParam.pingInterval;
   } while (timeLeft > 0);
   return (RUNCONTROL_OK);
