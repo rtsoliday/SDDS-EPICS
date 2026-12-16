@@ -45,9 +45,10 @@ usage: sddsApplyDispersionOffset <responseFile>
     program also waits this long after the last update.
   \item \verb|-pendIOtime| sets the time to wait for connections and for the
     energy readings (default 30 s).
-  \item \verb|-dryRun| prints the offsets once and writes nothing.
-    \verb|-steps| and \verb|-infiniteLoop| are then ignored. The offset PVs
-    must still be connected.
+  \item \verb|-dryRun| prints the offsets at each step and writes nothing.
+    \verb|-steps|, \verb|-interval|, \verb|-infiniteLoop| and
+    \verb|-runControl| work as without it, so run control can be tested
+    without changing the offsets. The offset PVs must still be connected.
   \item \verb|-verbose| prints the time of each step.
   \item \verb|-runControl| registers the program with the run control record
     \verb|pv|. The \verb|description| is required. \verb|pingTimeout|

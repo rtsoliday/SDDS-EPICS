@@ -121,13 +121,32 @@ def test_offsets_are_zero_without_insertion_devices(ioc, tmp_path):
   assert ioc.offsets() == [0, 0]
 
 
-@pytest.mark.parametrize("options", [[], ["-steps=3"], ["-infiniteLoop"]], ids=lambda value: "".join(value) or "alone")
-def test_dry_run_prints_the_offsets_once(ioc, tmp_path, options):
+@pytest.mark.parametrize("options,steps", [([], 1), (["-steps=3", "-interval=0.1"], 3)], ids=["alone", "-steps=3"])
+def test_dry_run_prints_the_offsets_at_each_step(ioc, tmp_path, options, steps):
   result = ioc.run(PROGRAM, *_arguments(tmp_path, ioc), "-dryRun", *options)
 
   lines = [line.split(" = ") for line in result.stdout.splitlines()]
-  assert [name for name, _ in lines] == [ioc.offset(bpm) for bpm in RESPONSE]
-  assert [float(value) for _, value in lines] == _expected()
+  assert [name for name, _ in lines] == [ioc.offset(bpm) for bpm in RESPONSE] * steps
+  assert [float(value) for _, value in lines] == _expected() * steps
+  assert ioc.offsets() == [UNTOUCHED] * 2
+
+
+def _last_printed(log):
+  """Offsets of the last complete step printed by -dryRun."""
+  text = log.read_text()
+  values = [line.split(" = ")[1] for line in text[:text.rfind("\n") + 1].splitlines() if " = " in line]
+  return [float(value) for value in values[-len(RESPONSE):]]
+
+
+@posix_only
+def test_dry_run_loop_follows_the_energy_until_it_is_stopped(ioc, tmp_path):
+  with _running(ioc, tmp_path, PROGRAM, *_arguments(tmp_path, ioc), "-dryRun", "-infiniteLoop", "-interval=0.2") as (process, log):
+    _eventually(lambda: _last_printed(log) == _expected(), log)
+    ioc.set("S92ID:USID:EnergyM", -48)
+    changed = _expected(dict(ENERGY, **{"S92ID:USID": -48}))
+    _eventually(lambda: _last_printed(log) == changed, log)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=5) == 0, log.read_text()
   assert ioc.offsets() == [UNTOUCHED] * 2
 
 
@@ -280,6 +299,15 @@ def test_offsets_are_written_with_run_control(ioc, run_control, tmp_path):
     assert ioc.offsets() == _expected(dict(ENERGY, **{"S91ID:USID": energy}))
   assert run_control.get("DESC") == "dispersion"
   assert run_control.get("MSG") == "Iterations started"
+  assert float(run_control.get("SEM")) == 1
+
+
+def test_dry_run_loops_with_run_control(ioc, run_control, tmp_path):
+  with _run_controlled(ioc, run_control, tmp_path, "-dryRun", "-steps=3", "-interval=0.2", "-verbose") as (process, log):
+    assert process.wait(timeout=20) == 0, log.read_text()
+  assert _steps(log) == 3
+  assert log.read_text().count("pretending writing Offset4C pvs done") == 3
+  assert ioc.offsets() == [UNTOUCHED] * 2
   assert float(run_control.get("SEM")) == 1
 
 

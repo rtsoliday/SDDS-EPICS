@@ -101,7 +101,8 @@ responseFile       response matrix file for dispersion (units m) vs. ID energy l
                    give the response to the upstream and downstream IDs listed in the IDsectorFile.\n\
 interval           provide the looping interval \n\
 runcontrol         provide runcontrol pv information \n\
-dryRun             if provided in dryRun mode, the Offset4C pvs will not be updated; the computed offsets are printed once.\n\
+dryRun             if provided in dryRun mode, the Offset4C pvs will not be updated; the computed offsets are printed at each step.\n\
+                   -steps, -interval, -infiniteLoop and -runControl work as in normal mode.\n\
 steps              number of steps to run.\n\
 infiniteLoop       if given, it will run endless.\n\
 IDsectorFile       provided ID information: columns Sector, Upstream and Downstream. The energy loss is read from\n\
@@ -293,9 +294,6 @@ int main(int argc, char **argv) {
   }
   if (infinite)
     loopParam.steps = INT_MAX;
-  /* dry run computes the offsets once; -steps and -infiniteLoop are ignored */
-  if (loopParam.dryRun)
-    loopParam.steps = 1;
   if (!loopParam.inputfile)
     SDDS_Bomb("no response filename");
   if (!IDsectorFile)
@@ -421,6 +419,9 @@ int main(int argc, char **argv) {
     if (loopParam.dryRun) {
       for (i = 0; i < resp_matrix.resp_rows; i++)
         fprintf(stdout, "%s:x:Offset4C = %g\n", resp_matrix.bpmName[i], resp_matrix.delta_setpoint[i]);
+      if (loopParam.verbose)
+        fprintf(stdout, "At %lf seconds, pretending writing Offset4C pvs done.\n", getTimeInSecs() - startTime0);
+      fflush(stdout);
     }
     if (!loopParam.dryRun) {
       for (i = 0; i < resp_matrix.resp_rows; i++) {
