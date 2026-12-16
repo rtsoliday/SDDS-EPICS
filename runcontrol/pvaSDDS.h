@@ -320,7 +320,7 @@ typedef struct
   double mean, median, sigma, min, max, spread, stDev, rms, MAD;
   bool haveGetPtr, havePutPtr, haveMonitorPtr;
   bool putPrepared;
-  bool putFailed; //PutPVAValues found that the PV refused the last value, or did not answer
+  bool putFailed; //The PV refused the last value, or did not answer. After PutPossiblePVAValues, also if the value could not be sent.
   char *units;
   int alarmSeverity;
   int L1Ptr;
@@ -382,6 +382,7 @@ long PrepPut(PVA_OVERALL *pva, long index, double *value, long length);
 long PrepPut(PVA_OVERALL *pva, long index, int64_t *value, long length);
 long PrepPut(PVA_OVERALL *pva, long index, char **value, long length);
 long PutPVAValues(PVA_OVERALL *pva);
+long PutPossiblePVAValues(PVA_OVERALL *pva);
 long MonitorPVAValues(PVA_OVERALL *pva);
 long PollMonitoredPVA(PVA_OVERALL *pva);
 long PollMonitoredPVA(PVA_OVERALL **pva, long count);
@@ -402,6 +403,7 @@ std::string GetStructureID(PVA_OVERALL *pva, long index);
 std::string GetFieldType(PVA_OVERALL *pva, long index);
 bool IsEnumFieldType(PVA_OVERALL *pva, long index);
 uint32_t GetElementCount(PVA_OVERALL *pva, long index);
+uint32_t GetPresentElementCount(PVA_OVERALL *pva, long index);
 std::string GetNativeDataType(PVA_OVERALL *pva, long index);
 std::string GetUnits(PVA_OVERALL *pva, long index);
 uint32_t GetEnumChoices(PVA_OVERALL *pva, long index, char ***choices);

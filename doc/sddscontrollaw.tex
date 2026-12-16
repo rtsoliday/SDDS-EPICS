@@ -298,8 +298,8 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
                the vector. If the waveform has more elements than the file has rows, Index
                must be 0, 1, 2 and so on; otherwise the program stops without writing.
                Elements of an actuator waveform without a matching actuator keep their
-               values. Note that for actuators, if the reading and writing name are
-               different, two parameters "ReadWaveformPV" and "WriteWaveformPV"
+               values with integral control, and are set to 0 with {\tt -proportional}.
+               Note that for actuators, if the reading and writing name are different, two parameters "ReadWaveformPV" and "WriteWaveformPV"
                should be given. For testing waveforms, there are two additional required columns:
                MaximumValue and MinimumValue, and one optional short column - Ignore:
                which set the flags of whether ignore the pvs in the waveform. If Ignore column

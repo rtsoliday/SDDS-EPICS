@@ -179,7 +179,7 @@ RUNCONTROL_PARAM rcParam; /* need to be global because some quantities are used
 #endif
 
 static int SignalEventArrived, NewPVs;
-static int restoreErrors = 0; /* nonzero if a PV refused its value */
+static int restoreErrors = 0; /* nonzero if a PV could not be set */
 volatile int sigint = 0;
 
 void SignalEventHandler(int i);
@@ -1332,7 +1332,15 @@ long SetupPVAConnection(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
       pva->pvaData[j].skip = true;
     }
   }
-  if (!newCount)
+  /* A PV that was not connected or not needed in the earlier cycles of a restore daemon has no
+   * reading yet. It needs one to be set. */
+  std::vector<bool> check(variables, newCount != 0);
+  bool unread = false;
+  for (j = 0; !newCount && control_name->pvarestore && j < pva->numPVs; j++) {
+    check[j] = control_name->valid[j] && strcmp(GetNativeDataType(pva, j).c_str(), "unknown") == 0;
+    unread = unread || check[j];
+  }
+  if (!newCount && !unread)
     return 0;
 
   getTimeBreakdown(&starttime, NULL, NULL, NULL, NULL, NULL, NULL);
@@ -1344,16 +1352,18 @@ long SetupPVAConnection(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
     freePVAGetReadings(pva);    //skip fields honored
     reallocPVA(pva, variables); //new skip fields set to false
   }
-  //List PV names
-  epics::pvData::shared_vector<std::string> names(pva->numPVs);
-  epics::pvData::shared_vector<std::string> providerNames(pva->numPVs);
-  for (j = 0; j < pva->numPVs; j++) {
-    names[j] = ControlName[j];
-    providerNames[j] = Provider[j];
+  if (newCount) {
+    //List PV names
+    epics::pvData::shared_vector<std::string> names(pva->numPVs);
+    epics::pvData::shared_vector<std::string> providerNames(pva->numPVs);
+    for (j = 0; j < pva->numPVs; j++) {
+      names[j] = ControlName[j];
+      providerNames[j] = Provider[j];
+    }
+    pva->pvaChannelNames = freeze(names);
+    pva->pvaProvider = freeze(providerNames);
+    ConnectPVA(pva, control_name->pendIOTime); //skip field not used. All new PVs are connected
   }
-  pva->pvaChannelNames = freeze(names);
-  pva->pvaProvider = freeze(providerNames);
-  ConnectPVA(pva, control_name->pendIOTime); //skip field not used. All new PVs are connected
   if (GetPVAValues(pva) == 1)                //skip fields honored
   {
     exit(1);
@@ -1375,6 +1385,8 @@ long SetupPVAConnection(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
   }
 
   for (i = 0; i < pva->numPVs; i++) {
+    if (!check[i])
+      continue;
     bool restoredWaveform = control_name->pvarestore && channelInfo[i].stringValue;
     if (pva->isConnected[i] == false) {
       //If initial connection fails, need good defaults.
@@ -2172,9 +2184,7 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
 
 long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
   long i, j;
-  short *scalarArrayError = (short *)calloc(pva->numPVs > 0 ? pva->numPVs : 1, sizeof(short));
-  if (!scalarArrayError)
-    SDDS_Bomb((char *)"memory allocation failure");
+  std::vector<bool> notSent(pva->numPVs, false);
   for (i = 0; i < pva->numPVs; i++) {
     if (control_name->valid[i]) {
       if (control_name->channelInfo[i].stringValue) {
@@ -2202,8 +2212,10 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
           count = elements;
         }
         if (PrepPut(pva, i, control_name->channelInfo[i].stringValue, count) == 1) {
-          fprintf(stderr, "ERROR: problem setting PV values\n");
-          exit(1);
+          notSent[i] = true;
+          restoreErrors = 1;
+          if (control_name->logFp)
+            fprintf(control_name->logFp, "Error, %s was not set to its value\n", control_name->ControlName[i]);
         }
         for (j = 0; j < control_name->channelInfo[i].length; j++) {
           free(control_name->channelInfo[i].stringValue[j]);
@@ -2218,7 +2230,7 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
           if (control_name->logFp)
             fprintf(control_name->logFp, "Error, snapshot has a scalar value for %s but the PV has %ld elements; not restored\n",
                     control_name->ControlName[i], (long)pva->pvaData[i].numGetElements);
-          scalarArrayError[i] = 1;
+          notSent[i] = true;
           continue;
         }
         /* The text of a state number may also be the label of a different state. */
@@ -2226,42 +2238,42 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
         if (control_name->numericalEnums && pva->pvaData[i].pvEnumeratedStructure && IsIntegerText(control_name->ValueString[i]))
           state = atof(control_name->ValueString[i]);
         if ((state >= 0 && state <= USHRT_MAX ? PrepPut(pva, i, state) : PrepPut(pva, i, control_name->ValueString[i])) == 1) {
-          fprintf(stderr, "ERROR: problem setting PV values\n");
-          exit(1);
+          notSent[i] = true;
+          restoreErrors = 1;
+          if (control_name->logFp)
+            fprintf(control_name->logFp, "Error, %s was not set to its value\n", control_name->ControlName[i]);
         }
       }
     }
   }
-  if (PutPVAValues(pva) == 1) {
-    long refused = 0;
+  if (PutPossiblePVAValues(pva) == 1) {
+    long failed = 0;
     fprintf(stderr, "ERROR: problem setting PV values\n");
     for (i = 0; i < pva->numPVs; i++)
       if (pva->pvaData[i].putFailed)
-        refused++;
+        failed++;
     /* The other PVs were set. A daemon continues, and reports the error in the log file. */
-    if (!refused)
+    if (!failed)
       exit(1);
     restoreErrors = 1;
   }
   for (i = 0; i < pva->numPVs; i++) {
     if (control_name->valid[i]) {
       if (pva->isConnected[i] == false) {
-        fprintf(stderr, "Error, no connection for %s\n", control_name->ControlName[i]);
         if (control_name->logFp)
           fprintf(control_name->logFp, "Error, no connection for %s\n", control_name->ControlName[i]);
         control_name->CAError[i] = 'y';
       } else if (pva->pvaData[i].putFailed) {
         if (control_name->logFp)
-          fprintf(control_name->logFp, "Error, %s did not accept its value\n", control_name->ControlName[i]);
+          fprintf(control_name->logFp, "Error, %s was not set to its value\n", control_name->ControlName[i]);
         control_name->CAError[i] = 'y';
-      } else if (scalarArrayError[i]) {
+      } else if (notSent[i]) {
         control_name->CAError[i] = 'y';
       } else {
         control_name->CAError[i] = 'n';
       }
     }
   }
-  free(scalarArrayError);
 
   /*new FPGA sectors 19,20,21,22 are installed behond a gateway, to make sure that gateway execute the setting command before exiting
     ca_pend_event() is required, H. Shang, 5/24/2013*/

@@ -348,9 +348,12 @@ def test_toggle_that_is_stopped_puts_the_values_back(ioc, tmp_path, final):
 
 
 @posix_only
-def test_toggle_that_is_interrupted_puts_the_values_back(ioc, tmp_path):
-  with _running(ioc, tmp_path, "toggle", f'-controlName={ioc.pv("move")},1,2', "-interval=5", "-finalSet=second") as (process, log):
-    _eventually(lambda: ioc.value("move") == 1, log)
+@pytest.mark.parametrize("final", ["first", "second"])
+@pytest.mark.parametrize("intervals,interrupted", [("5", 1), ("0.2,5", 2)], ids=["first interval", "last interval"])
+def test_toggle_that_is_interrupted_puts_the_values_back(ioc, tmp_path, intervals, interrupted, final):
+  """In the last interval, the final set was sent instead."""
+  with _running(ioc, tmp_path, "toggle", f'-controlName={ioc.pv("move")},1,2', f"-interval={intervals}", f"-finalSet={final}") as (process, log):
+    _eventually(lambda: ioc.value("move") == interrupted, log)
     process.send_signal(signal.SIGINT)
     assert process.wait(timeout=10) == 1, log.read_text()
   assert ioc.value("move") == 5

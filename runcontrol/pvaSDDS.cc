@@ -2645,57 +2645,174 @@ static void DiscardPut(PVA_OVERALL *pva, long index) {
   pva->pvaData[index].havePutPtr = false;
 }
 
-static bool HasAllAnswers(PVA_OVERALL *pva, const std::vector<long> &puts) {
-  bool complete = true;
+//Moves the puts that have no successful answer from puts to failed
+static void WaitForAnswers(PVA_OVERALL *pva, std::vector<long> &puts, std::vector<long> &failed) {
+  std::vector<long> answered;
   epicsUInt64 start = epicsMonotonicGet();
   for (size_t j = 0; j < puts.size(); j++) {
     std::string reason = "no answer";
     if (pva->pvaPutAnswers[puts[j]]->wait(start, GetAnswerTimeLimit(pva->pendIOTime))) {
       epics::pvData::Status status = pva->pvaPutAnswers[puts[j]]->getStatus();
-      if (status.isSuccess())
+      if (status.isSuccess()) {
+        answered.push_back(puts[j]);
         continue;
+      }
       reason = status.getMessage();
     }
     fprintf(stderr, "error: unable to create put request for %s: %s\n",
             pva->pvaChannelNames[puts[j]].c_str(), reason.c_str());
-    complete = false;
+    failed.push_back(puts[j]);
   }
-  return complete;
+  puts.swap(answered);
 }
 
 /*
   Connect new PVAccess puts, and read the present values of their PVs. Otherwise, pvaClient does
-  this in getData(), without a time limit.
+  this in getData(), without a time limit. Returns the puts that failed. Without putOthers, it
+  stops after the first step with a failure.
 */
-static bool InitializePuts(PVA_OVERALL *pva, const std::vector<long> &puts) {
-  bool ready = true;
-  try {
-    for (size_t j = 0; j < puts.size(); j++)
-      pva->pvaPutAnswers[puts[j]]->issueConnect(*pva->pvaClientPutPtr[puts[j]]);
-    ready = HasAllAnswers(pva, puts);
-    for (size_t j = 0; ready && j < puts.size(); j++)
-      pva->pvaPutAnswers[puts[j]]->issue(*pva->pvaClientPutPtr[puts[j]], &epics::pvaClient::PvaClientPut::issueGet);
-    ready = ready && HasAllAnswers(pva, puts);
-  } catch (std::exception &e) {
-    fprintf(stderr, "error: unable to create put requests: %s\n", e.what());
-    ready = false;
+static std::vector<long> InitializePuts(PVA_OVERALL *pva, std::vector<long> puts, bool putOthers) {
+  std::vector<long> failed;
+  for (int step = 0; step < 2 && (failed.empty() || putOthers); step++) {
+    std::vector<long> issued;
+    for (size_t j = 0; j < puts.size(); j++) {
+      try {
+        if (step == 0)
+          pva->pvaPutAnswers[puts[j]]->issueConnect(*pva->pvaClientPutPtr[puts[j]]);
+        else
+          pva->pvaPutAnswers[puts[j]]->issue(*pva->pvaClientPutPtr[puts[j]], &epics::pvaClient::PvaClientPut::issueGet);
+        issued.push_back(puts[j]);
+      } catch (std::exception &e) {
+        fprintf(stderr, "error: unable to create put request for %s: %s\n",
+                pva->pvaChannelNames[puts[j]].c_str(), e.what());
+        failed.push_back(puts[j]);
+      }
+    }
+    puts.swap(issued);
+    WaitForAnswers(pva, puts, failed);
   }
-  for (size_t j = 0; !ready && j < puts.size(); j++)
-    DiscardPut(pva, puts[j]);
-  return ready;
+  return failed;
+}
+
+static void ReleasePutValues(PVA_OVERALL *pva, long index) {
+  if (pva->pvaData[index].putData[0].stringValues != NULL) {
+    for (long j = 0; j < pva->pvaData[index].numPutElements; j++) {
+      free(pva->pvaData[index].putData[0].stringValues[j]);
+      pva->pvaData[index].putData[0].stringValues[j] = NULL;
+    }
+  }
+  pva->pvaData[index].numPutElements = 0;
+  pva->pvaData[index].putPrepared = false;
+}
+
+//The value of this PV can't be set, but those of the other PVs are
+static void LeaveOutPut(PVA_OVERALL *pva, long index) {
+  DiscardPut(pva, index);
+  ReleasePutValues(pva, index);
+  pva->pvaData[index].putFailed = true;
+}
+
+//Convert the new values to the type of the PV. Returns 1 if this is not possible.
+static long FillPut(PVA_OVERALL *pva, long i) {
+  std::string id;
+
+  if (!pva->pvaClientPutPtr[i] || !HasGetData(pva, i)) {
+    fprintf(stderr, "error: %s has no valid get/put data for the put request\n",
+            pva->pvaChannelNames[i].c_str());
+    return (1);
+  }
+#ifdef DEBUG
+  pva->pvaClientPutPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
+#endif
+  std::string requestedPath;
+  if (GetPVARequestedPath(pva, i, requestedPath))
+    return PutByPath(pva, i, pva->pvaClientPutPtr[i]->getData()->getPVStructure(), requestedPath) ? 1 : 0;
+  //get the id string from the GetPtr instead of the PutPtr
+  id = GetReadStructure(pva, i)->getStructure()->getID();
+  if (id == "epics:nt/NTScalar:1.0") {
+    if (PutNTScalarValue(pva, i)) {
+      return (1);
+    }
+  } else if (id == "epics:nt/NTScalarArray:1.0") {
+    if (PutNTScalarArrayValue(pva, i)) {
+      return (1);
+    }
+  } else if (id == "epics:nt/NTEnum:1.0") {
+    if (PutNTEnumValue(pva, i)) {
+      return (1);
+    }
+  } else if (id == "structure") {
+    epics::pvData::PVFieldPtrArray PVFieldPtrArray;
+    long fieldCount;
+    PVFieldPtrArray = pva->pvaClientPutPtr[i]->getData()->getPVStructure()->getPVFields();
+    fieldCount = pva->pvaClientPutPtr[i]->getData()->getPVStructure()->getStructure()->getNumberFields();
+    if (fieldCount > 1) {
+      if (PVFieldPtrArray[0]->getFieldName() != "value") {
+        pva->pvaClientPutPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
+        fprintf(stderr, "Error: sub-field is not specific enough\n");
+        return (1);
+      }
+    }
+    if (fieldCount == 0) {
+      fprintf(stderr, "Error: sub-field does not exist for %s\n", pva->pvaChannelNames[i].c_str());
+      return (1);
+    }
+    switch (PVFieldPtrArray[0]->getField()->getType()) {
+    case epics::pvData::scalar: {
+      if (PutScalarValue(pva, i, PVFieldPtrArray[0])) {
+        return (1);
+      }
+      break;
+    }
+    case epics::pvData::scalarArray: {
+      if (PutScalarArrayValue(pva, i, PVFieldPtrArray[0])) {
+        return (1);
+      }
+      break;
+    }
+    case epics::pvData::structure: {
+      if (PutStructureValue(pva, i, PVFieldPtrArray[0])) {
+        return (1);
+      }
+      break;
+    }
+    case epics::pvData::structureArray: {
+      size_t pos = pva->pvaChannelNames[i].find('.');
+      if (pos != std::string::npos) {
+        std::string afterDot = pva->pvaChannelNames[i].substr(pos + 1);
+        if (PutByPath(pva, i, pva->pvaClientPutPtr[i]->getData()->getPVStructure(), afterDot)) {
+          return (1);
+        }
+        break;
+      }
+      std::cerr << "Error: structureArray requires an index and a member (e.g. dimension[0].size, dimension(0).size, or dimension@0.size)" << std::endl;
+      return (1);
+    }
+    default: {
+      std::cerr << "ERROR: Need code to handle " << PVFieldPtrArray[0]->getField()->getType() << std::endl;
+      return (1);
+    }
+    }
+  } else {
+    std::cerr << "Error: unrecognized structure ID (" << id << ")" << std::endl;
+    return (1);
+  }
+  return (0);
 }
 
 /*
-  Put the values from the pva structure and send them to the PVs. See cavput.cc for an example on how to populate this pva structure.
-  Returns 1 if there was a problem. If PVs refused their values or did not answer, the other PVs were set, and putFailed tells which ones.
+  With putOthers, a PV that can't be set does not keep the other PVs from being set. Otherwise,
+  nothing is sent if a PV is not connected or can't hold its value.
 */
-long PutPVAValues(PVA_OVERALL *pva) {
-  long i, j, num = 0, failures = 0;
-  std::vector<long> caPuts, newPuts;
+static long PutValues(PVA_OVERALL *pva, bool putOthers) {
+  long i, num = 0, failures = 0;
+  std::vector<long> caPuts, newPuts, failedPuts;
   struct ca_client_context *caContext = NULL;
-  std::string id;
   epics::pvData::Status status;
 
+  /* The results of an earlier put must not be taken for those of this one */
+  for (i = 0; pva != NULL && i < pva->numPVs; i++)
+    pva->pvaData[i].putFailed = false;
   if (!RefreshConnectionState(pva)) {
     fprintf(stderr, "error: PVA channels have not been connected\n");
     return (1);
@@ -2711,7 +2828,10 @@ long PutPVAValues(PVA_OVERALL *pva) {
     if (pva->isConnected[i] == false) {
       if (pva->pvaData[i].putPrepared) {
         fprintf(stderr, "Error: Can't put value to %s. Not connected.\n", pva->pvaChannelNames[i].c_str());
-        return (1);
+        if (!putOthers)
+          return (1);
+        LeaveOutPut(pva, i);
+        failures++;
       }
       num++;
     } else if (pva->pvaData[i].putPrepared && (pva->pvaData[i].havePutPtr == false)) {
@@ -2728,6 +2848,11 @@ long PutPVAValues(PVA_OVERALL *pva) {
       } catch (std::exception &e) {
         fprintf(stderr, "error: unable to create put request for %s: %s\n",
                 pva->pvaChannelNames[i].c_str(), e.what());
+        if (putOthers) {
+          LeaveOutPut(pva, i);
+          failures++;
+          continue;
+        }
         newPuts.push_back(i);
         for (size_t k = 0; k < newPuts.size(); k++)
           DiscardPut(pva, newPuts[k]);
@@ -2736,103 +2861,29 @@ long PutPVAValues(PVA_OVERALL *pva) {
     }
   }
   pva->numNotConnected = num;
-  if (!InitializePuts(pva, newPuts))
+  failedPuts = InitializePuts(pva, newPuts, putOthers);
+  if (!failedPuts.empty() && !putOthers) {
+    for (size_t k = 0; k < newPuts.size(); k++)
+      DiscardPut(pva, newPuts[k]);
     return (1);
+  }
+  for (size_t k = 0; k < failedPuts.size(); k++)
+    LeaveOutPut(pva, failedPuts[k]);
+  failures += failedPuts.size();
 
   for (i = 0; i < pva->numPVs; i++) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
-    if (pva->pvaData[i].putPrepared) {
-      if (!pva->pvaClientPutPtr[i] || !HasGetData(pva, i)) {
-        fprintf(stderr, "error: %s has no valid get/put data for the put request\n",
-                pva->pvaChannelNames[i].c_str());
+    if (pva->pvaData[i].putPrepared && FillPut(pva, i)) {
+      if (!putOthers)
         return (1);
-      }
-#ifdef DEBUG
-      pva->pvaClientPutPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
-#endif
-      std::string requestedPath;
-      if (GetPVARequestedPath(pva, i, requestedPath)) {
-        if (PutByPath(pva, i, pva->pvaClientPutPtr[i]->getData()->getPVStructure(), requestedPath))
-          return (1);
-        continue;
-      }
-      //get the id string from the GetPtr instead of the PutPtr
-      id = GetReadStructure(pva, i)->getStructure()->getID();
-      if (id == "epics:nt/NTScalar:1.0") {
-        if (PutNTScalarValue(pva, i)) {
-          return (1);
-        }
-      } else if (id == "epics:nt/NTScalarArray:1.0") {
-        if (PutNTScalarArrayValue(pva, i)) {
-          return (1);
-        }
-      } else if (id == "epics:nt/NTEnum:1.0") {
-        if (PutNTEnumValue(pva, i)) {
-          return (1);
-        }
-      } else if (id == "structure") {
-        epics::pvData::PVFieldPtrArray PVFieldPtrArray;
-        long fieldCount;
-        PVFieldPtrArray = pva->pvaClientPutPtr[i]->getData()->getPVStructure()->getPVFields();
-        fieldCount = pva->pvaClientPutPtr[i]->getData()->getPVStructure()->getStructure()->getNumberFields();
-        if (fieldCount > 1) {
-          if (PVFieldPtrArray[0]->getFieldName() != "value") {
-            pva->pvaClientPutPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
-            fprintf(stderr, "Error: sub-field is not specific enough\n");
-            return (1);
-          }
-        }
-        if (fieldCount == 0) {
-          fprintf(stderr, "Error: sub-field does not exist for %s\n", pva->pvaChannelNames[i].c_str());
-          return (1);
-        }
-        switch (PVFieldPtrArray[0]->getField()->getType()) {
-        case epics::pvData::scalar: {
-          if (PutScalarValue(pva, i, PVFieldPtrArray[0])) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::scalarArray: {
-          if (PutScalarArrayValue(pva, i, PVFieldPtrArray[0])) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::structure: {
-          if (PutStructureValue(pva, i, PVFieldPtrArray[0])) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::structureArray: {
-          size_t pos = pva->pvaChannelNames[i].find('.');
-          if (pos != std::string::npos) {
-            std::string afterDot = pva->pvaChannelNames[i].substr(pos + 1);
-            if (PutByPath(pva, i, pva->pvaClientPutPtr[i]->getData()->getPVStructure(), afterDot)) {
-              return (1);
-            }
-            break;
-          }
-          std::cerr << "Error: structureArray requires an index and a member (e.g. dimension[0].size, dimension(0).size, or dimension@0.size)" << std::endl;
-          return (1);
-        }
-        default: {
-          std::cerr << "ERROR: Need code to handle " << PVFieldPtrArray[0]->getField()->getType() << std::endl;
-          return (1);
-        }
-        }
-      } else {
-        std::cerr << "Error: unrecognized structure ID (" << id << ")" << std::endl;
-        return (1);
-      }
+      LeaveOutPut(pva, i);
+      failures++;
     }
   }
 
   for (i = 0; i < pva->numPVs; i++) {
-    pva->pvaData[i].putFailed = false;
     if (pva->pvaData[i].putPrepared && !pva->pvaData[i].skip && !pva->usePutCallbacks &&
         pva->pvaProvider[i].compare("ca") == 0)
       caPuts.push_back(i);
@@ -2856,7 +2907,11 @@ long PutPVAValues(PVA_OVERALL *pva) {
       } catch (std::exception &e) {
         fprintf(stderr, "error: unable to issue put request for %s: %s\n",
                 pva->pvaChannelNames[i].c_str(), e.what());
-        return (1);
+        if (!putOthers)
+          return (1);
+        LeaveOutPut(pva, i);
+        failures++;
+        caPuts.erase(std::remove(caPuts.begin(), caPuts.end(), i), caPuts.end());
       }
     }
   }
@@ -2902,18 +2957,27 @@ long PutPVAValues(PVA_OVERALL *pva) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
-    if (pva->pvaData[i].putPrepared) {
-      if (pva->pvaData[i].putData[0].stringValues != NULL) {
-        for (j = 0; j < pva->pvaData[i].numPutElements; j++) {
-          free(pva->pvaData[i].putData[0].stringValues[j]);
-          pva->pvaData[i].putData[0].stringValues[j] = NULL;
-        }
-      }
-      pva->pvaData[i].numPutElements = 0;
-      pva->pvaData[i].putPrepared = false;
-    }
+    if (pva->pvaData[i].putPrepared)
+      ReleasePutValues(pva, i);
   }
   return (failures ? 1 : 0);
+}
+
+/*
+  Put the values from the pva structure and send them to the PVs. See cavput.cc for an example on how to populate this pva structure.
+  Returns 1 if there was a problem. If PVs refused their values or did not answer, the other PVs were set, and putFailed tells which ones.
+  Nothing was sent if a PV is not connected or can't hold its value. No putFailed is set then.
+*/
+long PutPVAValues(PVA_OVERALL *pva) {
+  return PutValues(pva, false);
+}
+
+/*
+  Same as PutPVAValues, but the other PVs are also set if a PV is not connected or can't hold its value. putFailed tells which ones
+  were not set.
+*/
+long PutPossiblePVAValues(PVA_OVERALL *pva) {
+  return PutValues(pva, true);
 }
 
 /*
@@ -3480,6 +3544,16 @@ uint32_t GetElementCount(PVA_OVERALL *pva, long index) {
       pva, index,
       std::tr1::static_pointer_cast<epics::pvData::PVScalarArray>(requestedField)->getLength());
   return 0;
+}
+
+//Elements of an array in the last reading. GetElementCount and numGetElements give NELM for an empty one.
+uint32_t GetPresentElementCount(PVA_OVERALL *pva, long index) {
+  if (!HasGetData(pva, index))
+    return 0;
+  epics::pvData::PVFieldPtr requestedField = GetRequestedField(pva, index);
+  if (!requestedField || requestedField->getField()->getType() != epics::pvData::scalarArray)
+    return 0;
+  return std::tr1::static_pointer_cast<epics::pvData::PVScalarArray>(requestedField)->getLength();
 }
 
 std::string GetNativeDataType(PVA_OVERALL *pva, long index) {

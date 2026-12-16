@@ -92,6 +92,27 @@ def test_actuator_waveform_keeps_other_elements(ioc, tmp_path, program, names):
   assert _array(ioc, "waveDOUBLE") == pytest.approx([9, 10, 13, 12, 15])
 
 
+@pytest.mark.parametrize("program,prefix", [("sddscontrollaw", ""), ("sddspvacontrollaw", ""), ("sddspvacontrollaw", "pva://")],
+                         ids=["sddscontrollaw", "sddspvacontrollaw-ca", "sddspvacontrollaw-pva"])
+@pytest.mark.parametrize("names", [["WaveformPV"], ["ReadWaveformPV", "WriteWaveformPV"]], ids=["one PV", "two PVs"])
+@pytest.mark.parametrize("rows", [5, 4], ids=["all rows", "last row missing"])
+def test_proportional_control_sends_no_old_changes(ioc, tmp_path, program, prefix, names, rows):
+  """The waveform holds changes that the IOC adds to the setpoints at every write.
+
+  d3 and d5 are not in the matrix. The last changes in these elements were sent again at every step.
+  """
+  listed = [("d1", 0), ("d2", 1), ("d3", 2), ("d4", 3), ("d5", 4)][:rows]
+  ioc.put("double", 1)
+  ioc.run("sddswput", _waveform(tmp_path / "start.sdds", ioc.pv("waveDOUBLE"), "double", [11.0, 12.0, 13.0, 14.0, 15.0]))
+  waveforms = _sdds(tmp_path / "actuators.sdds", [("DeviceName", "string"), ("Index", "long")],
+                    [((prefix + ioc.pv("waveDOUBLE"),) * len(names), listed)], [(name, "string") for name in names])
+
+  ioc.run(program, _matrix(ioc, tmp_path, ["d1", "d2", "d4"]), tmp_path / "output.sdds", "-proportional", "-gain=1",
+          "-steps=2", "-interval=0.1", f"-waveforms={waveforms},actuator")
+
+  assert _array(ioc, "waveDOUBLE") == pytest.approx([-1, -1, 0, -1, 0])
+
+
 @control_programs
 @pytest.mark.parametrize("names", [["WaveformPV"], ["ReadWaveformPV", "WriteWaveformPV"]], ids=["one PV", "two PVs"])
 def test_actuator_waveform_with_every_element_in_the_matrix(ioc, tmp_path, program, names):

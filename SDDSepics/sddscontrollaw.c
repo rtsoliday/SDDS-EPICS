@@ -8739,11 +8739,18 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   PVs = controlWaveforms->writeWaveformPV;
   channelInfo = controlWaveforms->writeChannelInfo;
 
-  /* A waveform can only be written as a whole. Elements without a matching actuator must
-     keep their values, so get the present values of the PV that is written. */
+  /* A waveform can only be written as a whole. With integral control, elements without a
+     matching actuator must keep their values, so get the present values of the PV that is
+     written. With proportional control they are 0: the PV may hold changes that are added
+     to the setpoints at every write, and the last change must not be made again. */
   *(channelInfo[0].count) = n;
   for (i = 0; i < n; i++) {
     length = controlWaveforms->writeLength[i];
+    if (!control->integral) {
+      for (j = 0; j < length; j++)
+        controlWaveforms->writeData[i][j] = 0;
+      continue;
+    }
     keep = length > controlWaveforms->waveformLength[i];
     for (j = 0; j < controlWaveforms->waveformLength[i] && !keep; j++)
       keep = controlWaveforms->readbackIndex[i][j] < 0;

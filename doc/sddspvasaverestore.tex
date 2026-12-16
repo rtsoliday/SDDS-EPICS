@@ -64,8 +64,10 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
 \begin{itemize}
   \item {\tt -save} --- read PV values and write them to the output file.
   \item {\tt -restore[=verify]} --- write values from the input file to PVs; optional {\tt verify} reads back each value.
-    If PVs refuse their values or do not answer, the program names them, restores the others and ends with exit status 1.
-    With {\tt -daemon} it reports them, also in the log file, and goes on.
+    If PVs are not connected, do not answer, refuse their values or cannot hold them (such as a number that is too large for an integer PV, or a word for a number),
+    the program names them, restores the others and ends with exit status 1.
+    With {\tt -daemon} it reports them, also in the log file, and goes on. A PV that connects later is set in the next restore.
+    The program still stops without restoring anything if a connected PV does not have the number of elements or the field type (scalar or scalarArray) that the file expects.
     A refusal behind a Channel Access gateway may not be noticed.
   \item {\tt -daemon} --- run in background, waiting for file changes or trigger PV activity.
   \item {\tt -dailyFiles} --- append the current date to the output filename.

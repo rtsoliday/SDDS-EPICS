@@ -100,14 +100,18 @@ Advanced Photon Source.
   values, although it works on changes. Loops that were tuned with the old
   behavior need a check.
 - [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex) uses all `b` coefficients of
-  a filter. Those of a higher order than the last `a` were ignored. On Windows
-  it waits for `-interval` between corrections, which it did not do.
-- `sddscontrollaw` and `sddspvacontrollaw` keep the values of actuator waveform
-  elements that have no matching actuator, instead of setting them to 0, and no
-  longer cut the waveform to the rows in the file. They stop if a waveform has
-  more elements than the file has rows and `Index` is not 0, 1, 2 and so on.
-  `sddspvacontrollaw` now works with a single `WaveformPV`. It needs one row
-  for each element of the waveforms that it reads.
+  a filter. Previously it used only `b0`, unless there was a `b` of a higher
+  order than the last `a`. Loops that were tuned with the old behavior need a
+  check. On Windows it waits for `-interval` between corrections, which it did
+  not do.
+- `sddscontrollaw` and `sddspvacontrollaw` with integral control keep the
+  values of actuator waveform elements that have no matching actuator, instead
+  of setting them to 0. With `-proportional` these elements are still
+  zeroed. Neither mode cuts the waveform to the rows in the file any longer.
+  They stop if a waveform has more elements than the file has rows and `Index`
+  is not 0, 1, 2 and so on. `sddspvacontrollaw` now works with a single
+  `WaveformPV`. It needs one row for each element of the waveforms that it
+  reads.
 - [`sddsoptimize`](doc/sddsoptimize.tex) stays within the limits with `-1dscan`
   and `-rcds`, and does not vary variables that have `Disable`=1 or equal
   limits. They are still set to their `InitialValue` at the start. It never
@@ -140,14 +144,19 @@ Advanced Photon Source.
   midnight comes between the rows that follow a trigger.
 - [`sddsimagemonitor`](doc/sddsimagemonitor.tex) with `-flushSteps` above 1
   writes every image. Previously each page had the first image of the group.
-- `BPS16monitor` treats a disconnected PV as a channel access error. Previously
-  it wrote the last waveform again as new data.
+- `BPS16monitor` treats a disconnected PV as a channel access error, so that by
+  default it skips the page. Previously it wrote the last waveform again as new
+  data. Without `-scalars` it no longer fails to write any pages.
 - [`cavput`](doc/cavput.tex), [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex)
   and [`sddspvasaverestore`](doc/sddspvasaverestore.tex) notice if a PV refuses
   a value that is sent with Channel Access. They name the PV and end with exit
-  status 1. Previously they reported success. `sddspvasaverestore` restores the
-  other PVs first, and its daemon goes on. Run control records are checked in the
-  same way. A refusal behind a Channel Access gateway may not be noticed.
+  status 1. Previously they reported success. Run control records are checked in
+  the same way. A refusal behind a Channel Access gateway may not be noticed.
+- `sddspvasaverestore -restore` restores all PVs that it can if others are not
+  connected, refuse their values or cannot hold them, such as a number that is
+  too large for an integer PV. It names the others and ends with exit status 1.
+  Its daemon goes on, and restores a PV that was not connected at first once it
+  is. Previously one such PV could keep all the others from being restored.
 - `sddscontrollaw` and `sddspvacontrollaw` with `-average=PVname=<name>` keep the
   last valid number of readings if the PV goes below 0.5. Previously they read
   nothing and used 0 as the readback. The time between corrections stays at

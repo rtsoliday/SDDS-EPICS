@@ -75,6 +75,24 @@ def test_append_keeps_existing_files_if_another_is_missing(ioc, tmp_path, order,
   assert _table(outputs[2], "a", "b") == [(7, 2)] * 2
 
 
+@posix_only
+@pytest.mark.parametrize("count", [16, 17, 200])
+def test_one_file_per_pv_with_many_pvs(ioc, tmp_path, monkeypatch, count):
+  """With more than 16 PVs, the logger used memory that was never set: it crashed, or lost files."""
+  # glibc fills new memory with this, so that the result does not depend on what was there.
+  monkeypatch.setitem(ioc.env, "MALLOC_PERTURB_", "165")
+  names = [f"R{i}" for i in range(count)]
+  source = _monitors(ioc, tmp_path / "source.sdds", **dict.fromkeys(names, "double"))
+  output = tmp_path / "output"
+  output.mkdir()
+
+  ioc.run("sddslogger", source, f"-onePvPerFile={output}", "-steps=3", "-sampleInterval=0.02", timeout=30)
+
+  assert sorted(path.name for path in output.iterdir()) == sorted(names)
+  for name in (names[0], names[-1]):
+    assert _table(output / name / "log", name) == [(1,)] * 3
+
+
 def test_append_to_many_files(ioc, tmp_path):
   """With more than 40 files the logger closes each one between writes."""
   source = _monitors(ioc, tmp_path / "source.sdds", a="double")

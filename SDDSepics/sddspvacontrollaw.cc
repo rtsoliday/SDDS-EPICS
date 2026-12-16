@@ -7551,12 +7551,15 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   /* pvaWriteChannel is only connected if the PVs for reading and writing differ */
   pva = PVs == controlWaveforms->waveformPV ? &controlWaveforms->pvaChannel : &controlWaveforms->pvaWriteChannel;
 
-  /* A waveform can only be written as a whole. Elements without a matching actuator, and
-     those after the last row of the file, must keep their values, so get the present values
-     of the PV that is written. Elements that it does not have yet are set to 0. */
+  /* A waveform can only be written as a whole. With integral control, elements without a
+     matching actuator, and those after the last row of the file, must keep their values, so
+     get the present values of the PV that is written. Elements that it does not have yet are
+     set to 0. With proportional control all these elements are 0: the PV may hold changes
+     that are added to the setpoints at every write, and the last change must not be made
+     again. */
   std::vector<bool> keep(n, false);
   std::vector<std::vector<double>> values(n);
-  for (i = 0; i < n; i++) {
+  for (i = 0; i < n && control->integral; i++) {
     length = controlWaveforms->waveformLength[i];
     keep[i] = (long)GetPresentElementCount(pva, i) > length;
     for (j = 0; j < length && !keep[i]; j++)
@@ -7572,9 +7575,16 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
     }
   }
   for (i = 0; i < n; i++) {
+    if (pva->isConnected[i] == false) {
+      fprintf(stderr, "Error, no connection for %s\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
+  }
+  for (i = 0; i < n; i++) {
     length = controlWaveforms->waveformLength[i];
     values[i].assign(length, 0);
-    if (keep[i] && pva->pvaData[i].numeric) {
+    if ((keep[i] || !control->integral) && pva->pvaData[i].numeric) {
       count = GetPresentElementCount(pva, i);
       if (count > pva->pvaData[i].numGetElements)
         count = pva->pvaData[i].numGetElements;
@@ -7585,8 +7595,8 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
         exit(1);
       }
       if (count > length)
-        values[i].resize(count);
-      for (j = 0; j < count; j++)
+        values[i].resize(count, 0);
+      for (j = 0; j < count && keep[i]; j++)
         values[i][j] = pva->pvaData[i].getData[0].values[j];
     }
     for (j = 0; j < length; j++) {
@@ -7608,10 +7618,6 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
 
   for (i = 0; i < n; i++) {
     channelInfo[i].flag = 0;
-    if (pva->isConnected[i] == false) {
-      pva->pvaData[i].skip = true;
-      continue;
-    }
     pva->pvaData[i].skip = false;
     switch (pva->pvaData[i].fieldType) {
     case epics::pvData::scalarArray: {

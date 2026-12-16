@@ -2857,6 +2857,8 @@ long setUpOnePvPerFileOutput(INPUTFILENAME **input, OUTPUTFILENAME **output, lon
     /* Create entries in input[i] and output[i] arrays.  All input[i] arrays are the same filename
        * while all output[i] arrays are the file rootnames (<dirname>/<pvName>/log)
        */
+    (*output)[i].filename = NULL;
+    (*output)[i].ReadbackIndex = NULL;
     (*input)[i].n_variables = 1;
     if (!((*input)[i].DeviceNames = malloc(sizeof(*((*input)[i].DeviceNames)))))
       SDDS_Bomb("memory allocation failure");

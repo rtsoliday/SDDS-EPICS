@@ -672,6 +672,9 @@ int main(int argc, char **argv) {
       oag_ca_pend_event(Interval2, &sigint);
     }
   }
+  /* An interrupted run puts back the original values, also in the last interval. */
+  if (sigint)
+    return (1);
 
   if (verbose) {
     elapsedTime = getTimeInSecs() - startTime;
