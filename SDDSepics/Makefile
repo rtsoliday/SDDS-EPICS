@@ -157,6 +157,7 @@ include ../Makefile.build
 
 $(OBJ_DIR)/pvaSDDS.$(OBJEXT) $(OBJ_DIR)/sddspvasaverestore.$(OBJEXT) \
 $(OBJ_DIR)/SDDSepics.$(OBJEXT) $(OBJ_DIR)/sddscasr.$(OBJEXT): ../epicsNumeric.h
+$(OBJ_DIR)/pvaSDDS.$(OBJEXT) $(OBJ_DIR)/sddscasr.$(OBJEXT): ../caReadBatch.h
 
 $(OBJ_DIR)/sddssynchlog$(EXEEXT): $(sddssynchlog_OBJS) $(PROD_DEPS)
 	$(LINKEXE) $(OUTPUTEXE) $(sddssynchlog_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)

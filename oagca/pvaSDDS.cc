@@ -50,10 +50,10 @@
 #include <inttypes.h>
 #include <cstring>
 #include <map>
-#include <set>
 #include <sstream>
 #include <cadef.h>
 #include "../epicsNumeric.h"
+#include "../caReadBatch.h"
 #include <epicsEvent.h>
 #include <epicsGuard.h>
 #include <epicsMutex.h>
@@ -118,23 +118,17 @@ private:
   alternative: the IOC holds them back while the record is busy, and a value could then
   arrive after a newer one.
 
-  The first three objects are never deleted, because CA threads can still use them while
+  The first two objects are never deleted, because CA threads can still use them while
   the program exits.
 */
 static epicsMutex &caPutMutex = *new epicsMutex;
 static std::map<std::string, std::string> &caPutRefusals = *new std::map<std::string, std::string>; //reason by PV name
-static std::set<std::string> &caReadErrors = *new std::set<std::string>; //PVs that answered the reading with an error
 static std::map<std::string, chid> caPutChannels; //channels of the context of the "ca" provider
 
 static void CAExceptionHandler(struct exception_handler_args args) {
   if (args.op == CA_OP_PUT && args.chid) {
     epicsGuard<epicsMutex> guard(caPutMutex);
     caPutRefusals[ca_name(args.chid)] = ca_message(args.stat);
-    return;
-  }
-  if (args.op == CA_OP_GET && args.chid && args.stat != ECA_DISCONN) {
-    epicsGuard<epicsMutex> guard(caPutMutex);
-    caReadErrors.insert(ca_name(args.chid));
     return;
   }
   fprintf(stderr, "Channel Access exception: %s%s%s\n", ca_message(args.stat),
@@ -218,15 +212,11 @@ static struct ca_client_context *GetCAProviderContext(const std::string &channel
 static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct ca_client_context *context) {
   long failures = 0;
   bool searching = false;
-  bool complete;
-  //An answer always contains the end of a string
-  std::vector<char> &answers = *new std::vector<char>(puts.size() * MAX_STRING_SIZE, 'x');
+  std::vector<CA_SCALAR_READ> replies(puts.size());
   CAContextGuard guard(context);
 
-  if (!guard.attached) {
-    delete &answers;
+  if (!guard.attached)
     return 0;
-  }
   for (size_t i = 0; i < puts.size(); i++) {
     const std::string &name = pva->pvaChannelNames[puts[i]];
     chid channel;
@@ -240,11 +230,20 @@ static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct 
     ca_pend_io(GetAnswerTimeLimit(pva->pendIOTime));
   for (size_t i = 0; i < puts.size(); i++) {
     std::map<std::string, chid>::iterator channel = caPutChannels.find(pva->pvaChannelNames[puts[i]]);
-    if (channel != caPutChannels.end() && ca_state(channel->second) == cs_conn &&
-        ca_get(DBR_STRING, channel->second, &answers[i * MAX_STRING_SIZE]) == ECA_NORDACCESS)
-      answers[i * MAX_STRING_SIZE] = 0;
+    if (channel != caPutChannels.end() && ca_state(channel->second) == cs_conn) {
+      replies[i].channel = &channel->second;
+      replies[i].type = DBR_STRING;
+    }
   }
-  complete = ca_pend_io(pva->pendIOTime) == ECA_NORMAL;
+  readScalarBatch(replies.data(), replies.size(), pva->pendIOTime);
+  // A timed-out read closes only the private check channel. Recreate it on demand.
+  for (size_t i = 0; i < puts.size(); i++) {
+    if (replies[i].status == ECA_TIMEOUT) {
+      std::map<std::string, chid>::iterator channel = caPutChannels.find(pva->pvaChannelNames[puts[i]]);
+      if (channel != caPutChannels.end() && !channel->second)
+        caPutChannels.erase(channel);
+    }
+  }
 
   epicsGuard<epicsMutex> refusalGuard(caPutMutex);
   for (size_t i = 0; i < puts.size(); i++) {
@@ -252,7 +251,7 @@ static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct 
     std::map<std::string, std::string>::iterator refusal = caPutRefusals.find(name);
     if (refusal != caPutRefusals.end()) {
       fprintf(stderr, "error: %s refused the value: %s\n", name.c_str(), refusal->second.c_str());
-    } else if (memchr(&answers[i * MAX_STRING_SIZE], 0, MAX_STRING_SIZE) == NULL && !caReadErrors.count(name)) {
+    } else if (!replies[i].answered && replies[i].status != ECA_NORDACCESS) {
       fprintf(stderr, "error: no answer from %s after the \"put\" request, so it may not have the new value\n", name.c_str());
     } else {
       continue;
@@ -260,9 +259,6 @@ static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct 
     pva->pvaData[puts[i]].putFailed = true;
     failures++;
   }
-  //Otherwise, the CA library writes answers that arrive later to this memory
-  if (complete)
-    delete &answers;
   return failures;
 }
 
@@ -2970,7 +2966,6 @@ static long PutValues(PVA_OVERALL *pva, bool putOthers) {
   if (!caPuts.empty() && (caContext = GetCAProviderContext(pva->pvaChannelNames[caPuts[0]]))) {
     epicsGuard<epicsMutex> guard(caPutMutex);
     caPutRefusals.clear();
-    caReadErrors.clear();
   }
 
   for (i = 0; i < pva->numPVs; i++) {

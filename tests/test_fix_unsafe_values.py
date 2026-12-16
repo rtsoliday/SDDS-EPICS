@@ -378,6 +378,28 @@ def test_loggers_report_unanswered_reads(ioc, tmp_path, program, options, column
   assert rows[0] == rows[-1] == (50.0, 0.0)
 
 
+@posix_only
+def test_logger_keeps_a_new_strobe_during_a_slow_read(soft_ioc, ioc, both, tmp_path):
+  """Two more strobes arrive while the logger is reading the first sample."""
+  source = _sdds(tmp_path / "input.sdds", [("ControlName", "string"), ("ReadbackName", "string")],
+                 [((), [(ioc.pv("double"), "value")])])
+  output = tmp_path / "log.sdds"
+  soft_ioc.put("integer", "100")
+  ioc.put("double", 4)
+  with _running(both, tmp_path, "sddslogger", source, output, "-steps=2", "-pendIOtime=5",
+                f"-dataStrobePV={soft_ioc.pv('integer')}") as (process, log):
+    _eventually(lambda: "setup trigger" in log.read_text(), log)
+    time.sleep(0.5)
+    with _hung(ioc):
+      soft_ioc.put("integer", "101")
+      time.sleep(0.4)  # Allow the logger to claim 101 and start the blocked read.
+      soft_ioc.put("integer", "102")
+      soft_ioc.put("integer", "103")
+      time.sleep(0.2)
+    assert process.wait(timeout=10) == 0, log.read_text()
+  assert _table(output, "Time,MissedStrobes,value") == [(101, 0, 4), (103, 1, 4)]
+
+
 def test_logger_counts_errors_in_all_averaged_samples(soft_ioc, tmp_path):
   source = _sdds(tmp_path / "input.sdds",
                  [("ControlName", "string"), ("ReadbackName", "string"), ("ReadbackUnits", "string")],

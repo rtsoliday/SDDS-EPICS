@@ -287,6 +287,7 @@
 #include "sddsInput.h"
 #include "SDDSepics.h"
 #include "../epicsNumeric.h"
+#include "../caReadBatch.h"
 
 #ifdef USE_RUNCONTROL
 #  include <libruncontrol.h>
@@ -1525,7 +1526,8 @@ long SetupCAConnection(CONTROL_NAME *control_name) {
   getTimeBreakdown(&starttime, NULL, NULL, NULL, NULL, NULL, NULL);
   for (j = 0; j < variables; j++) {
     if (control_name->valid[j]) {
-      if (control_name->newFlag[j]) {
+      /* Timed-out verification reads close their channel before releasing the buffer. */
+      if (control_name->newFlag[j] || !channelInfo[j].channelID) {
         channelInfo[j].flag = 0;
         if (ca_search(ControlName[j], &(channelInfo[j].channelID)) != ECA_NORMAL) {
           channelInfo[j].channelID = NULL;
@@ -2487,9 +2489,10 @@ static int PutTextWaveform(CHANNEL_INFO *channelInfo, long count) {
 }
 
 long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
-  long i, caErrors = 0, timedOut, failedWrites = 0;
+  long i, caErrors = 0, failedWrites = 0;
   CHANNEL_INFO *channelInfo;
-  char **VS;
+  CA_SCALAR_READ *reads;
+  char (*VS)[250];
   struct dbr_ctrl_double *DV;
   char format[20];
   channelInfo = control_name->channelInfo;
@@ -2584,48 +2587,35 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
   }
 
   if (control_name->verify) {
-    VS = (char **)malloc(sizeof(char *) * control_name->variables);
-    DV = (struct dbr_ctrl_double *)malloc(sizeof(struct dbr_ctrl_double) * control_name->variables);
+    VS = calloc(control_name->variables, sizeof(*VS));
+    DV = calloc(control_name->variables, sizeof(*DV));
+    reads = calloc(control_name->variables, sizeof(*reads));
+    if (control_name->variables && (!VS || !DV || !reads))
+      SDDS_Bomb("memory allocation failure");
     for (i = 0; i < control_name->variables; i++) {
-      VS[i] = (char *)malloc(sizeof(char) * 250);
-      MarkArrayUnread(VS[i], MAX_STRING_SIZE);
-      MarkScalarUnread(&DV[i].value);
-      if (control_name->valid[i] && control_name->CAError[i] == 'n') {
-        caErrors = 0;
-        /*No waveform checking yet*/
-        if (channelInfo[i].length == 1 && !channelInfo[i].waveformData && !channelInfo[i].stringValue) {
-          if (control_name->channelInfo[i].dataType == SDDS_STRING) {
-            if (ca_get(DBR_STRING, channelInfo[i].channelID, VS[i]) != ECA_NORMAL)
-              caErrors = 1;
-          } else {
-            if (ca_get(DBR_CTRL_DOUBLE,
-                       channelInfo[i].channelID, &DV[i]) != ECA_NORMAL)
-              caErrors = 1;
-          }
-          if (caErrors) {
-            fprintf(stderr, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-            if (control_name->logFp)
-              fprintf(control_name->logFp, "Error, unable to get value of %s\n", control_name->ControlName[i]);
-            control_name->CAError[i] = 'y';
-          }
+      if (control_name->valid[i] && control_name->CAError[i] == 'n' &&
+          channelInfo[i].length == 1 && !channelInfo[i].waveformData && !channelInfo[i].stringValue) {
+        reads[i].channel = &channelInfo[i].channelID;
+        if (channelInfo[i].dataType == SDDS_STRING) {
+          reads[i].type = DBR_STRING;
+          reads[i].value = VS[i];
+        } else {
+          reads[i].type = DBR_CTRL_DOUBLE;
+          reads[i].value = &DV[i];
         }
       }
     }
-
-    timedOut = ca_pend_io(control_name->pendIOTime) != ECA_NORMAL;
-    if (timedOut) {
-      for (i = 0; i < control_name->variables; i++) {
-        if (control_name->valid[i] && control_name->CAError[i] == 'n' &&
-            channelInfo[i].length == 1 && !channelInfo[i].waveformData && !channelInfo[i].stringValue) {
-          if (channelInfo[i].dataType == SDDS_STRING ? ArrayIsUnread(VS[i], MAX_STRING_SIZE) : ScalarIsUnread(&DV[i].value)) {
-            control_name->CAError[i] = 'y';
-            fprintf(stderr, "Error: Can not read value of %s\n", control_name->ControlName[i]);
-            if (control_name->logFp)
-              fprintf(control_name->logFp, "Error: Can not read value of %s\n", control_name->ControlName[i]);
-          }
-        }
+    readScalarBatch(reads, control_name->variables, control_name->pendIOTime);
+    for (i = 0; i < control_name->variables; i++) {
+      if (reads[i].channel && reads[i].status != ECA_NORMAL) {
+        const char *reason = reads[i].status == ECA_TIMEOUT ? "Can not read" : "unable to get";
+        control_name->CAError[i] = 'y';
+        fprintf(stderr, "Error: %s value of %s\n", reason, control_name->ControlName[i]);
+        if (control_name->logFp)
+          fprintf(control_name->logFp, "Error: %s value of %s\n", reason, control_name->ControlName[i]);
       }
     }
+    free(reads);
 
     for (i = 0; i < control_name->variables; i++) {
       if (control_name->valid[i] && control_name->CAError[i] == 'n') {
@@ -2689,12 +2679,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
       }
     }
 
-    /* A reply that comes after a timeout is still written to these buffers. */
-    if (!timedOut) {
-      for (i = 0; i < control_name->variables; i++)
-        free(VS[i]);
-      free(DV);
-    }
+    free(DV);
     free(VS);
   }
   return !failedWrites;

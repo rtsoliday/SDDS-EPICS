@@ -353,6 +353,7 @@ typedef struct
 {
   char *filename, **DeviceNames, **ReadMessages, **ReadbackNames, **ReadbackUnits;
   long n_variables, CAerrors;
+  long rowMissedStrobes;
   long rowCAerrors; /* CA errors in all the samples averaged for the next row */
   int32_t *Average, *DoublePrecision;
   double *ScaleFactors, *DeadBands, *values, *baselineValues;
@@ -379,10 +380,7 @@ typedef struct
   char *PV;
   chid channelID;
   double currentValue;
-  short triggered, datalogged, initialized;
-  /* used with channel access routines to give index via callback: */
-  long usrValue;
-  long trigStep; /* trigStep: the Step where trigger occurs */
+  short triggered, initialized;
   long datastrobeMissed;
 } DATASTROBE_TRIGGER;
 
@@ -603,6 +601,8 @@ int main(int argc, char **argv) {
   int filestat_failed;
   int watchInput = 0, ping;
   long datastrobeTriggerPresent = 0, doDisconnect = 0;
+  long missedStrobes = 0;
+  double strobeTime = 0;
   long currentFile = 0;
   double t1, t2;
   short highTimePrecision = 0;
@@ -1362,12 +1362,6 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    if (datastrobeTriggerPresent) {
-      epicsMutexLock(datastrobeTriggerMutex);
-      datastrobeTrigger.datastrobeMissed = 0;
-      datastrobeTrigger.trigStep = Step;
-      epicsMutexUnlock(datastrobeTriggerMutex);
-    }
     ElapsedTime = getTimeInSecs() - StartTime;
     RunTime = getTimeInSecs() - RunStartTime;
     if (enforceTimeLimit && RunTime > TotalTime) {
@@ -1421,12 +1415,18 @@ int main(int argc, char **argv) {
     if (datastrobeTriggerPresent) {
       ping = 0;
       while (1) {
-        int triggered;
+        /* Claim the event and its timestamp together. A new strobe during
+           this sample belongs to the next step, even if no row is ready. */
         epicsMutexLock(datastrobeTriggerMutex);
-        triggered = datastrobeTrigger.triggered;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-        if (triggered)
+        if (datastrobeTrigger.triggered) {
+          strobeTime = datastrobeTrigger.currentValue;
+          missedStrobes = datastrobeTrigger.datastrobeMissed;
+          datastrobeTrigger.triggered = 0;
+          datastrobeTrigger.datastrobeMissed = 0;
+          epicsMutexUnlock(datastrobeTriggerMutex);
           break;
+        }
+        epicsMutexUnlock(datastrobeTriggerMutex);
         if (ping == 20) {
           ping = 0;
 #ifdef USE_RUNCONTROL
@@ -1569,13 +1569,6 @@ int main(int argc, char **argv) {
       }
       if (CondMode & RETAKE_STEP)
         Step--;
-      if (datastrobeTriggerPresent) {
-        epicsMutexLock(datastrobeTriggerMutex);
-        datastrobeTrigger.datalogged = 1;
-        datastrobeTrigger.triggered = 0;
-        datastrobeTrigger.datastrobeMissed = 0;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-      }
       if (InhibitWaitTime > 0) {
 #ifdef USE_RUNCONTROL
         if ((rcParam.PV) && (InhibitWaitTime > 2)) {
@@ -1629,47 +1622,8 @@ int main(int argc, char **argv) {
         if (sigint)
           return (1);
       }
-      if (datastrobeTriggerPresent) {
-        ping = 0;
-        while (1) {
-          int triggered;
-          epicsMutexLock(datastrobeTriggerMutex);
-          triggered = datastrobeTrigger.triggered;
-          epicsMutexUnlock(datastrobeTriggerMutex);
-          if (triggered)
-            break;
-          if (ping == 20) {
-            ping = 0;
-#ifdef USE_RUNCONTROL
-            if (rcParam.PV) {
-              if (runControlPingWhileSleep(.1)) {
-                fprintf(stderr, "Problem pinging the run control record.\n");
-                return (1);
-              }
-            } else {
-              oag_ca_pend_event(.1, &sigint);
-            }
-#else
-            oag_ca_pend_event(.1, &sigint);
-#endif
-          } else {
-            ping++;
-            oag_ca_pend_event(.1, &sigint);
-          }
-          if (sigint)
-            return (1);
-        }
-      }
-
       if (CondMode & RETAKE_STEP)
         Step--;
-      if (datastrobeTriggerPresent) {
-        epicsMutexLock(datastrobeTriggerMutex);
-        datastrobeTrigger.datalogged = 1;
-        datastrobeTrigger.triggered = 0;
-        datastrobeTrigger.datastrobeMissed = 0;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-      }
       continue;
     }
 
@@ -1682,13 +1636,6 @@ int main(int argc, char **argv) {
       } else if (onerrorindex == ONERROR_SKIPROW) {
         for (i = 0; i < numFiles; i++)
           ClearSamples(&input[i]);
-        if (datastrobeTriggerPresent) {
-          epicsMutexLock(datastrobeTriggerMutex);
-          datastrobeTrigger.datalogged = 1;
-          datastrobeTrigger.triggered = 0;
-          datastrobeTrigger.datastrobeMissed = 0;
-          epicsMutexUnlock(datastrobeTriggerMutex);
-        }
         continue;
       } else if (onerrorindex == ONERROR_EXIT) {
         return (1);
@@ -1703,6 +1650,7 @@ int main(int argc, char **argv) {
         ClearSamples(&input[i]);
       } else {
         changedFiles++;
+        input[i].rowMissedStrobes += missedStrobes;
         if (++input[i].logStep >= LogInterval)
           readyFiles++;
       }
@@ -1714,16 +1662,8 @@ int main(int argc, char **argv) {
         printf("Step %ld---changes not outside deadbands---continuing\n", Step);
       fflush(stdout);
     }
-    if (!changedFiles) {
-      if (datastrobeTriggerPresent) {
-        epicsMutexLock(datastrobeTriggerMutex);
-        datastrobeTrigger.datalogged = 1;
-        datastrobeTrigger.triggered = 0;
-        datastrobeTrigger.datastrobeMissed = 0;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-      }
+    if (!changedFiles)
       continue;
-    }
 
     /*Don't know why this would ever be true but it seems to happen*/
     /*
@@ -1740,24 +1680,11 @@ int main(int argc, char **argv) {
       */
 
     if (highTimePrecision) {
-      if (datastrobeTriggerPresent) {
-        double strobeTime;
-        epicsMutexLock(datastrobeTriggerMutex);
-        strobeTime = datastrobeTrigger.currentValue;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-        /* This is a double value because EPICS does not support long doubles */
-        LEpochTime = strobeTime;
-      } else
-        LEpochTime = getLongDoubleTimeInSecs();
+      LEpochTime = datastrobeTriggerPresent ? (long double)strobeTime : getLongDoubleTimeInSecs();
       ElapsedTime = LEpochTime - StartTime;
       RunTime = LEpochTime - RunStartTime;
     } else {
-      if (datastrobeTriggerPresent) {
-        epicsMutexLock(datastrobeTriggerMutex);
-        EpochTime = datastrobeTrigger.currentValue;
-        epicsMutexUnlock(datastrobeTriggerMutex);
-      } else
-        EpochTime = getTimeInSecs();
+      EpochTime = datastrobeTriggerPresent ? strobeTime : getTimeInSecs();
       ElapsedTime = EpochTime - StartTime;
       RunTime = EpochTime - RunStartTime;
     }
@@ -1770,17 +1697,10 @@ int main(int argc, char **argv) {
       printf("Step %ld. Reading devices at %f seconds.\n", Step, ElapsedTime);
       fflush(stdout);
     }
-    if (!readyFiles) {
+    if (missedStrobes)
+      fprintf(stderr, "%lf - data strobe missed = %ld\n", getTimeInSecs(), missedStrobes);
+    if (!readyFiles)
       continue;
-    }
-    if (datastrobeTriggerPresent) {
-      long missedStrobes;
-      epicsMutexLock(datastrobeTriggerMutex);
-      missedStrobes = datastrobeTrigger.datastrobeMissed;
-      epicsMutexUnlock(datastrobeTriggerMutex);
-      if (missedStrobes)
-        fprintf(stderr, "%lf - data strobe missed = %ld\n", getTimeInSecs(), missedStrobes);
-    }
 
     for (i = 0; i < numFiles; i++) {
       if (input[i].logStep < LogInterval)
@@ -1818,10 +1738,6 @@ int main(int argc, char **argv) {
         }
       }
       if (datastrobeTriggerPresent && (!minimal)) {
-        long missedStrobes;
-        epicsMutexLock(datastrobeTriggerMutex);
-        missedStrobes = datastrobeTrigger.datastrobeMissed;
-        epicsMutexUnlock(datastrobeTriggerMutex);
         if (highTimePrecision) {
           if (!SDDS_SetRowValues(&output_page[i], SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow[i],
                                  "TimeWS", getLongDoubleTimeInSecs(),
@@ -1838,7 +1754,7 @@ int main(int argc, char **argv) {
           }
         }
         if (!SDDS_SetRowValues(&output_page[i], SDDS_BY_NAME | SDDS_PASS_BY_VALUE, outputRow[i],
-                               "MissedStrobes", missedStrobes,
+                               "MissedStrobes", input[i].rowMissedStrobes,
                                NULL)) {
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
           errorFound = 1;
@@ -1906,13 +1822,6 @@ int main(int argc, char **argv) {
     if (generationsTimeLimit > 0 && getTimeInSecs() > generationsTimeStop)
       newFileCountdown = 0;
     flushStep++;
-    if (datastrobeTriggerPresent) {
-      epicsMutexLock(datastrobeTriggerMutex);
-      datastrobeTrigger.datalogged = 1;
-      datastrobeTrigger.triggered = 0;
-      datastrobeTrigger.datastrobeMissed = 0;
-      epicsMutexUnlock(datastrobeTriggerMutex);
-    }
     if (flushInterval == 1 || flushStep >= flushInterval) {
       t1 = getTimeInSecs();
       if (verbose) {
@@ -1929,30 +1838,16 @@ int main(int argc, char **argv) {
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
         if (doDisconnect && !SDDS_DisconnectFile(&output_page[i]))
           SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
-
-        /* Initially I thought it would be good to check if the data strobe triggered
-                 while we were writing to the file system. The idea would be to then stop
-                 writing the data and lengthen the SDDS tables. Then next time through the
-                 loop we would then finish writing the SDDS files. One problem with this
-                 method is that we would just continue to allocate memory if there was a problem
-                 with the file system. So instead I have opted to ignore the data strobe
-                 until all the files have been written. This will mean we don't have to
-                 allocate any more memory. The downside is that it will log the data with an
-                 an offset to the data strobe and it may miss a strobe entirely.
-                 if (datastrobeTrigger.triggered) {
-                 fprintf(stderr, "%lf - data strobe detected while writing files\n", getTimeInSecs());
-                 break;
-                 }
-              */
       }
-      {
+      /* A pending strobe stays available for the next step. */
+      if (datastrobeTriggerPresent) {
         int triggered;
         epicsMutexLock(datastrobeTriggerMutex);
         triggered = datastrobeTrigger.triggered;
         epicsMutexUnlock(datastrobeTriggerMutex);
         if (triggered) {
-        t2 = getTimeInSecs();
-        fprintf(stderr, "Data strobe detected while writing files (%lf). Gap time = %lf\n", t2, t2 - t1);
+          t2 = getTimeInSecs();
+          fprintf(stderr, "Data strobe pending after writing files (%lf). Gap time = %lf\n", t2, t2 - t1);
         }
       }
       /*
@@ -2146,6 +2041,7 @@ void FreeInputFiles(INPUTFILENAME *input, long numFiles) {
 void ClearSamples(INPUTFILENAME *input) {
   long i;
   input->logStep = 0;
+  input->rowMissedStrobes = 0;
   for (i = 0; i < input->n_variables; i++) {
     input->averageValues[i] = 0;
     input->samplesRead[i] = 0;
@@ -2774,7 +2670,6 @@ void datastrobeTriggerEventHandler(struct event_handler_args event) {
   if (datastrobeTrigger.initialized == 0) {
     /* the first callback is just the connection event */
     datastrobeTrigger.initialized = 1;
-    datastrobeTrigger.datalogged = 1;
     epicsMutexUnlock(datastrobeTriggerMutex);
     return;
   }
@@ -2782,22 +2677,18 @@ void datastrobeTriggerEventHandler(struct event_handler_args event) {
 #ifdef DEBUG
   fprintf(stderr, "chid=%d, current=%f\n", (int)datastrobeTrigger.channelID, datastrobeTrigger.currentValue);
 #endif
-  datastrobeTrigger.triggered = 1;
-  if (!datastrobeTrigger.datalogged)
+  if (datastrobeTrigger.triggered)
     datastrobeTrigger.datastrobeMissed++;
-  datastrobeTrigger.datalogged = 0;
+  datastrobeTrigger.triggered = 1;
   epicsMutexUnlock(datastrobeTriggerMutex);
   return;
 }
 
 long setupDatastrobeTriggerCallbacks(DATASTROBE_TRIGGER *datastrobeTrigger) {
   epicsMutexLock(datastrobeTriggerMutex);
-  datastrobeTrigger->trigStep = -1;
   datastrobeTrigger->currentValue = 0;
   datastrobeTrigger->triggered = 0;
   datastrobeTrigger->datastrobeMissed = 0;
-  datastrobeTrigger->usrValue = 1;
-  datastrobeTrigger->datalogged = 0;
   datastrobeTrigger->initialized = 0;
   epicsMutexUnlock(datastrobeTriggerMutex);
   if (ca_search(datastrobeTrigger->PV, &datastrobeTrigger->channelID) != ECA_NORMAL) {
@@ -2807,7 +2698,7 @@ long setupDatastrobeTriggerCallbacks(DATASTROBE_TRIGGER *datastrobeTrigger) {
   ca_poll();
   if (ca_add_masked_array_event(DBR_DOUBLE, 1, datastrobeTrigger->channelID,
                                 datastrobeTriggerEventHandler,
-                                (void *)&datastrobeTrigger, (ca_real)0, (ca_real)0,
+                                NULL, (ca_real)0, (ca_real)0,
                                 (ca_real)0, NULL, DBE_VALUE) != ECA_NORMAL) {
     fprintf(stderr, "error: unable to setup datastrobe callback for control name %s\n",
             datastrobeTrigger->PV);

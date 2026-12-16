@@ -242,6 +242,33 @@ def test_add_writes_nothing_without_all_current_values(ioc, tmp_path):
 
 
 @posix_only
+@pytest.mark.parametrize("program,mode,message", [
+  ("sddscasr", "-restore=verify", "Can not read value of"),
+  ("sddspvasaverestore", "-restore", "no answer from"),
+])
+def test_restore_daemon_reuses_channels_after_timeouts(soft_ioc, ioc, both, tmp_path, program, mode, message):
+  """Late string and numeric replies must not reach the next cycle's buffers."""
+  live = soft_ioc.pv("double")
+  slow = [ioc.pv("double"), ioc.pv("text")]
+  snapshot = _snapshot(tmp_path / "in.sdds", [(live, "5"), (slow[0], "7"), (slow[1], "ready")])
+  with _daemon(both, tmp_path, program, snapshot, mode, "-pendIOtime=0.5") as (process, log, cycle):
+    for attempt in range(1, 4):
+      soft_ioc.put("double", "0")
+      with _hung(ioc):
+        cycle()
+        assert float(soft_ioc.get("double")) == 5
+        for pv in slow:
+          assert log.read_text().count(f"{message} {pv}") == attempt, log.read_text()
+        assert f"{message} {live}" not in log.read_text()
+      ioc.put("double", 0)
+      ioc.put("text", "waiting")
+      cycle()
+      assert _number(ioc, "double") == 7 and ioc.get("text") == "ready"
+      assert log.read_text().count(message) == attempt * len(slow), log.read_text()
+    assert process.poll() is None
+
+
+@posix_only
 def test_add_daemon_goes_on_after_a_missing_value(soft_ioc, ioc, both, tmp_path):
   snapshot = _snapshot(tmp_path / "in.sdds", [(soft_ioc.pv("double"), "0.5"), (ioc.pv("double"), "0.5")])
   soft_ioc.put("double", "100")

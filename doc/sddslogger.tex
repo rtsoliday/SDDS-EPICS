@@ -163,7 +163,11 @@ Writes values of process variables or devices to a binary SDDS file.
       Because the calls to the control system may take up a significant amount of time, the average
       effective time interval may be longer than specified.
   \item {\tt -dataStrobePV=<PVname>} --- Logs data when the named PV changes value,
-      typically to the current UNIX time, providing an external data strobe.
+      typically to the current UNIX time. Each strobe supplies at most one
+      sample. With \verb|-logInterval|, the row uses the last sample's strobe
+      time. If several strobes arrive before the next sample, the logger
+      keeps the newest and counts the others in \verb|MissedStrobes| for
+      that row. The \verb|-onePvPerFile| layout omits this column.
   \item {\tt -logInterval=<interval>} --- Specifies the number of sampling intervals to average before
       writing to the output file. Samples that could not be read are left out of the average. If a
       process variable could not be read at all during the interval, zero is logged.

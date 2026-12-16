@@ -94,6 +94,12 @@ Advanced Photon Source.
   triggers. Previously a trigger stayed off until the logger was restarted if
   it fired together with another one of the same output file. Values that
   could not be read are now counted in `CAerrors`, which was always zero.
+- With `-dataStrobePV`, [`sddslogger`](doc/sddslogger.tex) uses each strobe
+  for at most one sample, including when averaging. A strobe received during
+  a read stays pending for the next step.
+- Channel Access write checks and `sddscasr` verification now cancel
+  unanswered reads before releasing their buffers. Repeated timeouts no
+  longer retain a new set of buffers on each cycle.
 - Averages in [`sddslogger`](doc/sddslogger.tex) and
   [`sddspvalogger`](doc/sddspvalogger.tex) use only the samples that were read.
   Previously missing samples counted as zero. With `-oncaerror=skip`,

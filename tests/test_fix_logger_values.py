@@ -216,6 +216,46 @@ def _inputs(ioc, tmp_path, band=0.5, **files):
   return names
 
 
+@pytest.mark.parametrize("precision", [(), ("-highTimePrecision",)], ids=["double", "long-double"])
+def test_logger_averages_distinct_strobes(ioc, tmp_path, precision):
+  """One strobe supplies just one sample, even before a row is ready."""
+  ioc.put("integer", 100)
+  ioc.put("double", 4)
+  with _running(ioc, tmp_path, "sddslogger", *_inputs(ioc, tmp_path, output="double"),
+                f"-dataStrobePV={ioc.pv('integer')}", "-steps=2", "-logInterval=2",
+                "-verbose", *precision) as (process, log):
+    _eventually(lambda: "setup trigger" in log.read_text(), log)
+    ioc.wait_for_ca_monitor(process)
+    ioc.put("integer", 101)
+    _eventually(lambda: "Step 0. Reading" in log.read_text(), log)
+    ioc.put("double", 10)
+    assert "Step 1. Reading" not in log.read_text(), log.read_text()
+    ioc.put("integer", 102)
+    assert process.wait(timeout=10) == 0, log.read_text()
+  assert _table(tmp_path / "output", "Step,Time,V,MissedStrobes") == [(1, 102, 7, 0)]
+
+
+def test_rejected_sample_consumes_one_strobe(ioc, tmp_path):
+  """Retaking a step after a failed condition must use the next strobe."""
+  conditions = _sdds(tmp_path / "conditions.sdds",
+                     [("ControlName", "string"), ("LowerLimit", "double"), ("UpperLimit", "double")],
+                     [((), [(ioc.pv("double"), 1, 3)])])
+  ioc.put("integer", 100)
+  ioc.put("double", 0)
+  with _running(ioc, tmp_path, "sddslogger", *_inputs(ioc, tmp_path, output="double"),
+                f"-dataStrobePV={ioc.pv('integer')}", "-steps=1", "-verbose",
+                f"-conditions={conditions},allMustPass,retakeStep") as (process, log):
+    _eventually(lambda: "setup trigger" in log.read_text(), log)
+    ioc.wait_for_ca_monitor(process)
+    ioc.put("integer", 101)
+    _eventually(lambda: "failed condition test" in log.read_text(), log)
+    ioc.put("double", 2)
+    ioc.put("integer", 102)
+    assert process.wait(timeout=10) == 0, log.read_text()
+    assert log.read_text().count("failed condition test") == 1
+  assert _table(tmp_path / "output", "Step,Time,V") == [(0, 102, 2)]
+
+
 def test_quiet_file_does_not_stop_the_others(ioc, tmp_path):
   """counter changes between all samples, quiet never does."""
   ioc.run("sddslogger", *_inputs(ioc, tmp_path, first="quiet", second="counter", third="quiet"), "-steps=20", "-sampleInterval=0.25",
