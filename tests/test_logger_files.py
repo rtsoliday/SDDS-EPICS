@@ -193,10 +193,12 @@ def test_pvalogger_writes_all_rows_after_a_signal(ioc, tmp_path, number):
   assert len(_table(output, "V")) >= 10
 
 
-@pytest.mark.parametrize("options", [["-generations=rowlimit=10"], ["-dailyFiles=rowlimit=10"]], ids=["generations", "daily"])
-def test_pvalogger_writes_all_rows_when_it_changes_files(ioc, tmp_path, options):
+@pytest.mark.parametrize("name", ["log", "log" + 120 * "x"], ids=["short", "long"])
+@pytest.mark.parametrize("options", [["-generations=rowlimit=10"], ["-dailyFiles=rowlimit=10"], ["-monthlyFiles=rowlimit=10"]],
+                         ids=["generations", "daily", "monthly"])
+def test_pvalogger_writes_all_rows_when_it_changes_files(ioc, tmp_path, options, name):
   source = _pva_monitors(ioc, tmp_path / "source.sdds")
-  ioc.run("sddspvalogger", source, tmp_path / "log", "-steps=25", "-sampleInterval=0.02", "-flushInterval=7", *options)
+  ioc.run("sddspvalogger", source, tmp_path / name, "-steps=25", "-sampleInterval=0.02", "-flushInterval=7", *options)
   assert [len(_table(path, "V")) for path in sorted(tmp_path.glob("log*"))] == [10, 10, 5]
 
 

@@ -310,7 +310,7 @@ int main(int argc, char **argv) {
   CHANNEL_ASSIGNMENT *assignment;
   STAT_OUTPUT *statOutput;
 
-  long i, j, i_arg, scalarParameters, assignments, statOutputs, region;
+  long i, j, i_arg, scalarParameters = 0, assignments, statOutputs, region;
   long waveformLength;
   char s[1024], s1[1024];
   char *TimeStamp;

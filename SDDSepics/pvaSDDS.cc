@@ -3482,6 +3482,16 @@ uint32_t GetElementCount(PVA_OVERALL *pva, long index) {
   return 0;
 }
 
+//Elements of an array in the last reading. GetElementCount and numGetElements give NELM for an empty one.
+uint32_t GetPresentElementCount(PVA_OVERALL *pva, long index) {
+  if (!HasGetData(pva, index))
+    return 0;
+  epics::pvData::PVFieldPtr requestedField = GetRequestedField(pva, index);
+  if (!requestedField || requestedField->getField()->getType() != epics::pvData::scalarArray)
+    return 0;
+  return std::tr1::static_pointer_cast<epics::pvData::PVScalarArray>(requestedField)->getLength();
+}
+
 std::string GetNativeDataType(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return "unknown";

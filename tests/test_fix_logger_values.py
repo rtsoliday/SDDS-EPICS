@@ -326,6 +326,27 @@ def test_monitor_writes_rows_after_a_trigger_at_midnight(ioc, tmp_path):
   assert steps == [steps[0] + i for i in range(24)]
 
 
+# --- names of the output files ------------------------------------------------------------------
+
+@pytest.mark.parametrize("program,option", [
+  ("sddsmonitor", "-dailyFiles"), ("sddsmonitor", "-generations"),
+  ("sddslogger", "-dailyFiles"), ("sddslogger", "-dailyFiles=timetag"), ("sddslogger", "-monthlyFiles"), ("sddslogger", "-generations"),
+  ("sddslogonchange", "-dailyFiles"),
+])
+def test_long_output_names(ioc, tmp_path, program, option):
+  """Daily and monthly files crashed the loggers if the output name had 72 or more characters."""
+  output = tmp_path / ("log_100%d_" + 120 * "x")
+  if program == "sddslogonchange":
+    source, options = _changes(ioc, tmp_path / "in.sdds", counter=None), ["-timeDuration=2", "-pendEventTime=0.1", "-sddslogger"]
+  else:
+    source = _monitors(ioc, tmp_path / "in.sdds", "counter")
+    options = ["-steps=3", "-interval=0.2" if program == "sddsmonitor" else "-sampleInterval=0.2"]
+  ioc.run(program, source, output, option, *options)
+  path, = _logs(tmp_path)
+  assert path.name.startswith(output.name + "-")
+  assert len(_table(path, "counter")) >= 3
+
+
 # --- sddsimagemonitor ---------------------------------------------------------------------------
 
 def _image(number):
@@ -355,6 +376,9 @@ def test_image_monitor_keeps_every_image(ioc, tmp_path, flush, layout):
     assert process.wait(timeout=20) == 0, log.read_text()
 
   assert _parameters(output, "ImageUniqueID", "ImageTime") == [(number, 1000 + number) for number in range(1, 6)]
+  if layout:
+    # They were taken from another place in memory.
+    assert _parameters(output, "IndexDimension", "IndexMinimum", "IndexMaximum") == [(ROWS, 0, ROWS - 1)] * 5
   for number in range(1, 6):
     values = [64.0] * 4 + _image(number)[4:]
     if layout:
@@ -365,6 +389,23 @@ def test_image_monitor_keeps_every_image(ioc, tmp_path, flush, layout):
                       "-columns=" + ("Waveform" if layout else "Index,HLine0,HLine1,HLine2")], dict(os.environ))
     assert result.returncode == 0, result.stderr
     assert [tuple(map(float, line.split())) for line in result.stdout.splitlines() if line.strip()] == expected, f"image {number}"
+
+
+@pytest.mark.parametrize("layout", [[], ["-singleColumn"]], ids=["columns", "single column"])
+def test_image_monitor_axis_parameters(ioc, tmp_path, layout):
+  """Each option describes its own axis."""
+  def monitor(name, *options):
+    ioc.run("sddsimagemonitor", tmp_path / name, f"-PVnames={ioc.pv('cam')}", "-steps=1", *layout, *options)
+    return [_parameters(tmp_path / name, *(f"{axis}{field}" for field in ("Dimension", "Interval", "Minimum", "Maximum")))
+            for axis in ("X", "Y")]
+
+  x = f"-xParameter=dimension={COLUMNS},name=X,interval=0.5,minimum=1,maximum=2"
+  y = f"-yParameter=dimension={ROWS},name=Y,interval=0.25,minimum=3,maximum=3.75"
+  expected = [[(COLUMNS, 0.5, 1, 2)], [(ROWS, 0.25, 3, 3.75)]]
+  assert monitor("xy.sdds", x, y) == expected
+  assert monitor("yx.sdds", y, x) == expected
+  result = ioc.run("sddsimagemonitor", tmp_path / "none.sdds", f"-PVnames={ioc.pv('cam')}", "-steps=1", "-xParameter=name=X", check=False)
+  assert result.returncode and "invalid -xParameter syntax/values" in result.stderr
 
 
 # --- BPS16monitor -------------------------------------------------------------------------------

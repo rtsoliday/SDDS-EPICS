@@ -435,11 +435,11 @@ int main(int argc, char **argv) {
       case CLO_XPARAMETER:
         s_arg[i_arg].n_items -= 1;
         if (!scanItemList(&dummyFlags, s_arg[i_arg].list + 1, &s_arg[i_arg].n_items, 0,
-                          "di ension", SDDS_LONG, &xParDim, 1, 0,
+                          "dimension", SDDS_LONG, &xParDim, 1, 0,
                           "name", SDDS_STRING, &xParName, 1, 0,
                           "interval", SDDS_DOUBLE, &xParInterval, 1, 0,
                           "minimum", SDDS_DOUBLE, &xParMin, 1, 0,
-                          "maximum", SDDS_DOUBLE, &yParMax, 1, 0,
+                          "maximum", SDDS_DOUBLE, &xParMax, 1, 0,
                           NULL) ||
             xParDim < 1)
           SDDS_Bomb("invalid -xParameter syntax/values (the dimension size should be greater than 1)");
@@ -1508,7 +1508,7 @@ int writeOutputFile(SDDS_DATASET *outTable, short singleColumn, PAGE_DATA *page_
         }
         if (!yParGiven) {
           yParMin = 0;
-          yParMax = dim0[i - 1];
+          yParMax = dim0[i] - 1;
           yParInterval = 1;
         }
       }

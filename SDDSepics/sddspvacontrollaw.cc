@@ -188,6 +188,7 @@ typedef struct
   CHANNEL_INFO *channelInfo, *writeChannelInfo;
   PVA_OVERALL pvaChannel, pvaWriteChannel;
   int32_t **readbackIndex, *waveformLength;
+  short *indexOkay; /*1 if Index is 0 to waveformLength-1, so that the rows are the elements */
   double **waveformData;
   double *readbackValue; /*the index is consistent with that of readbacks */
 } WAVE_FORMS;
@@ -290,6 +291,7 @@ typedef struct
 void SetupRawPVAConnection(char **PVname, CHANNEL_INFO *channelInfo, long n, double pendIOTime, PVA_OVERALL *pva);
 void initializeWaveforms(WAVE_FORMS *wave_forms);
 void initializeTestWaveforms(WAVEFORM_TESTS *waveform_test);
+static short indexesAreElements(int32_t *index, long n);
 long isSorted(int32_t *index, long n);
 void SortBPMsByIndex(char ***PV, int32_t *index, long n);
 void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *readback, long verbose, double pendIOTime);
@@ -684,8 +686,9 @@ CASecurityTest checks the channel access write permission of the control PVs.\n\
                waveforms. <type>=readback, offset, actuator or ffSetpoint or test.\n\
                The waveform file contains \"WaveformPV\" parameter, \n\
                \"DeviceName\" and \"Index\" columns, which is the index of DeviceName in \n\
-               the vector. Give one row for each element. Elements of an actuator waveform\n\
-               without a matching actuator keep their values. Note that for actuators, if the reading and writing name are\n\
+               the vector. Give one row for each element. Only WriteWaveformPV may have more\n\
+               elements, if Index is 0, 1, 2 and so on. These, and the elements of an actuator waveform\n\
+               without a matching actuator, keep their values. Note that for actuators, if the reading and writing name are\n\
                different, two parameters \"ReadWaveformPV\" and \"WriteWaveformPV\" \n\
                should be given. For testing waveforms, there are two additional required columns: \n\
                MaximumValue and MinimumValue, and one optional short column - Ignore: \n\
@@ -5898,6 +5901,7 @@ void initializeWaveforms(WAVE_FORMS *wave_forms) {
   wave_forms->waveformData = NULL;
   wave_forms->readbackIndex = NULL;
   wave_forms->waveformLength = NULL;
+  wave_forms->indexOkay = NULL;
   wave_forms->readbackValue = NULL;
   wave_forms->channelInfo = NULL;
   wave_forms->writeChannelInfo = NULL;
@@ -6540,6 +6544,11 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
         FreeEverything();
         exit(1);
       }
+      if ((wave_forms->indexOkay = (short*)SDDS_Realloc(wave_forms->indexOkay, sizeof(*wave_forms->indexOkay) * (m + 1))) == NULL) {
+        fprintf(stderr, "memory allocation failure\n");
+        FreeEverything();
+        exit(1);
+      }
       if ((wave_forms->waveformLength = (int32_t*)SDDS_Realloc(wave_forms->waveformLength, sizeof(*wave_forms->waveformLength) * (m + 1))) == NULL) {
         fprintf(stderr, "memory allocation failure\n");
         FreeEverything();
@@ -6598,6 +6607,8 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
         wave_forms->writeChannelInfo[m].waveformData = wave_forms->waveformData[m];
       }
 
+      wave_forms->indexOkay[m] = indexesAreElements(index, rows);
+
       /* sort the bpms by the index in waveform */
       SortBPMsByIndex(&DeviceNames, index, rows);
       for (j = 0; j < rows; j++) {
@@ -6650,6 +6661,26 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
     FreeEverything();
     exit(1);
   }
+}
+
+/* returns 1 if the indexes, in any order, are 0, 1, 2 ... n-1 */
+static short indexesAreElements(int32_t *index, long n) {
+  long i;
+  short *seen, result = 1;
+
+  if ((seen = (short*)calloc(n, sizeof(*seen))) == NULL) {
+    fprintf(stderr, "memory allocation failure\n");
+    FreeEverything();
+    exit(1);
+  }
+  for (i = 0; i < n && result; i++) {
+    if (index[i] < 0 || index[i] >= n || seen[index[i]])
+      result = 0;
+    else
+      seen[index[i]] = 1;
+  }
+  free(seen);
+  return result;
 }
 
 long isSorted(int32_t *index, long n) {
@@ -7335,6 +7366,10 @@ void cleanupWaveforms(WAVE_FORMS *wave_forms) {
       free(wave_forms->waveformLength);
       wave_forms->waveformLength = NULL;
     }
+    if (wave_forms->indexOkay) {
+      free(wave_forms->indexOkay);
+      wave_forms->indexOkay = NULL;
+    }
     if (wave_forms->writeChannelInfo && (wave_forms->writeChannelInfo != wave_forms->channelInfo)) {
       if (wave_forms->writeChannelInfo[0].count)
         free(wave_forms->writeChannelInfo[0].count);
@@ -7502,12 +7537,12 @@ void cleanupTestWaveforms(WAVEFORM_TESTS *waveform_tests) {
 }
 
 long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, double pendIOTime) {
-  long i, n, length, j, k, keep = 0;
+  long i, n, length, count, j, k;
+  bool read = false;
   char **PVs;
   CHANNEL_INFO *channelInfo;
   PVA_OVERALL *pva;
 
-  length = 0;
   if (!controlWaveforms->waveforms)
     return 0;
   n = controlWaveforms->waveforms;
@@ -7516,12 +7551,19 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   /* pvaWriteChannel is only connected if the PVs for reading and writing differ */
   pva = PVs == controlWaveforms->waveformPV ? &controlWaveforms->pvaChannel : &controlWaveforms->pvaWriteChannel;
 
-  /* A waveform can only be written as a whole. Elements without a matching actuator must
-     keep their values, so get the present values of the PV that is written. */
-  for (i = 0; i < n; i++)
-    for (j = 0; j < controlWaveforms->waveformLength[i] && !keep; j++)
-      keep = controlWaveforms->readbackIndex[i][j] < 0;
-  if (keep) {
+  /* A waveform can only be written as a whole. Elements without a matching actuator, and
+     those after the last row of the file, must keep their values, so get the present values
+     of the PV that is written. Elements that it does not have yet are set to 0. */
+  std::vector<bool> keep(n, false);
+  std::vector<std::vector<double>> values(n);
+  for (i = 0; i < n; i++) {
+    length = controlWaveforms->waveformLength[i];
+    keep[i] = (long)GetPresentElementCount(pva, i) > length;
+    for (j = 0; j < length && !keep[i]; j++)
+      keep[i] = controlWaveforms->readbackIndex[i][j] < 0;
+    read = read || keep[i];
+  }
+  if (read) {
     freePVAGetReadings(pva);
     if (GetPVAValues(pva) == 1) {
       fprintf(stderr, "Error reading PVs\n");
@@ -7531,27 +7573,31 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   }
   for (i = 0; i < n; i++) {
     length = controlWaveforms->waveformLength[i];
-    if (pva->isConnected[i] &&
-        (pva->pvaData[i].numGetReadings < 1 ||
-         pva->pvaData[i].getData == NULL ||
-         pva->pvaData[i].getData[0].values == NULL ||
-         pva->pvaData[i].numGetElements != length)) {
-      fprintf(stderr, "Error: %s waveform length different from expected\n", PVs[i]);
-      FreeEverything();
-      exit(1);
+    values[i].assign(length, 0);
+    if (keep[i] && pva->pvaData[i].numeric) {
+      count = GetPresentElementCount(pva, i);
+      if (count > pva->pvaData[i].numGetElements)
+        count = pva->pvaData[i].numGetElements;
+      if (count > length && !controlWaveforms->indexOkay[i]) {
+        fprintf(stderr, "Error: %s has %ld elements, but the waveform file has %ld rows for it and Index is not 0 to %ld. Give one row for each element.\n",
+                PVs[i], count, length, length - 1);
+        FreeEverything();
+        exit(1);
+      }
+      if (count > length)
+        values[i].resize(count);
+      for (j = 0; j < count; j++)
+        values[i][j] = pva->pvaData[i].getData[0].values[j];
     }
     for (j = 0; j < length; j++) {
       k = controlWaveforms->readbackIndex[i][j];
-      if (k < 0) {
-        if (pva->isConnected[i])
-          controlWaveforms->waveformData[i][j] = pva->pvaData[i].getData[0].values[j];
-      } else {
+      if (k >= 0) {
         if (!isfinite(control->value[0][k])) {
           fprintf(stderr, "error: NaN or Inf found after matrix-readback multiplication (if none was found in the readbacks, which would be printed before this error message, check the matrix). Execution aborted.\n");
           FreeEverything();
           exit(1);
         }
-        controlWaveforms->waveformData[i][j] = control->value[0][k];
+        values[i][j] = control->value[0][k];
       }
     }
   }
@@ -7570,8 +7616,7 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
     switch (pva->pvaData[i].fieldType) {
     case epics::pvData::scalarArray: {
       if (pva->pvaData[i].numeric) {
-        if (PrepPut(pva, i, controlWaveforms->waveformData[i],
-                    controlWaveforms->waveformLength[i])) {
+        if (PrepPut(pva, i, values[i].data(), values[i].size())) {
           fprintf(stderr, "error: unable to prepare waveform for %s\n", PVs[i]);
           FreeEverything();
           exit(1);

@@ -127,6 +127,55 @@ def test_actuator_waveform_that_is_not_described_completely(ioc, tmp_path, progr
     assert values == pytest.approx([10, 11, 12, 14])
 
 
+@control_programs
+@pytest.mark.parametrize("provider", ["ca", "pva"])
+@pytest.mark.parametrize("start,expected", [
+  ([], [10, 11, 12]),
+  ([1.0, 2.0], [10, 11, 12]),
+  ([1.0, 2.0, 3.0, 4.0, 5.0], [10, 11, 12, 4, 5]),
+  ([0.0] * 16, [10, 11, 12] + [0] * 13),
+], ids=["empty", "shorter", "longer", "full of zeros"])
+@pytest.mark.parametrize("matched", [3, 2], ids=["all in the matrix", "d3 not in the matrix"])
+def test_written_waveform_with_another_length(ioc, tmp_path, program, provider, start, expected, matched):
+  """The PV that is written is empty after the IOC starts, and may have more elements than the file has rows.
+
+  sddspvacontrollaw stopped, although the new values do not depend on what the PV has.
+  """
+  ioc.stop()
+  ioc.start()
+  ioc.put("double", 1)
+  ioc.run("sddswput", _waveform(tmp_path / "read.sdds", ioc.pv("waveDOUBLE"), "double", [11.0, 12.0, 13.0]))
+  if start:
+    ioc.run("sddswput", _waveform(tmp_path / "start.sdds", ioc.pv("waveFLOAT"), "float", start))
+  prefix = "pva://" if provider == "pva" and program == "sddspvacontrollaw" else ""
+  waveforms = _sdds(tmp_path / "actuators.sdds", [("DeviceName", "string"), ("Index", "long")],
+                    [((prefix + ioc.pv("waveDOUBLE"), prefix + ioc.pv("waveFLOAT")), [("d1", 0), ("d2", 1), ("d3", 2)])],
+                    [("ReadWaveformPV", "string"), ("WriteWaveformPV", "string")])
+  names = ["d1", "d2", "d3"][:matched]
+  ioc.run(program, _matrix(ioc, tmp_path, names), tmp_path / "output.sdds", "-gain=1", "-steps=2", "-interval=0.1",
+          f"-waveforms={waveforms},actuator")
+  if matched == 2:
+    # d3 keeps its value. An element that the PV did not have is 0.
+    expected = expected[:2] + [start[2] if len(start) > 2 else 0] + expected[3:]
+  assert _array(ioc, "waveFLOAT") == pytest.approx(expected)
+
+
+@control_programs
+def test_longer_written_waveform_needs_the_index_of_each_element(ioc, tmp_path, program):
+  """The third row is the fourth element, so the rows do not tell where the values go."""
+  ioc.put("double", 1)
+  ioc.run("sddswput", _waveform(tmp_path / "read.sdds", ioc.pv("waveDOUBLE"), "double", [11.0, 12.0, 13.0]))
+  ioc.run("sddswput", _waveform(tmp_path / "start.sdds", ioc.pv("waveFLOAT"), "float", [1.0, 2.0, 3.0, 4.0]))
+  waveforms = _sdds(tmp_path / "actuators.sdds", [("DeviceName", "string"), ("Index", "long")],
+                    [((ioc.pv("waveDOUBLE"), ioc.pv("waveFLOAT")), [("d1", 0), ("d2", 1), ("d4", 3)])],
+                    [("ReadWaveformPV", "string"), ("WriteWaveformPV", "string")])
+  result = ioc.run(program, _matrix(ioc, tmp_path, ["d1", "d2", "d4"]), tmp_path / "output.sdds", "-gain=1", "-steps=1",
+                   "-interval=0.1", f"-waveforms={waveforms},actuator", check=False)
+  assert result.returncode != 0
+  assert f"{ioc.pv('waveFLOAT')} has 4 elements" in result.stdout + result.stderr
+  assert _array(ioc, "waveFLOAT") == [1, 2, 3, 4]
+
+
 # --- sddsoptimize -------------------------------------------------------------------------------
 
 METHODS = ["-simplex=restarts=1,cycles=1,evaluations=25", "-rcds=evaluations=25", "-rcds=evaluations=25,noise=0.01",
@@ -344,10 +393,23 @@ def test_cavput_refuses_a_state_that_does_not_exist(ioc, provider, value):
 @providers
 def test_cavput_refuses_waveform_elements_out_of_range(ioc, provider):
   """The same check for each element."""
-  ioc.run("sddswput", _waveform(ioc.directory / "start.sdds", ioc.pv("waveSHORT"), "short", [1, 2, 3]))
-  result = ioc.run("cavput", f"-list={ioc.pv('waveSHORT')}=3 4 40000 5", f"-provider={provider}", "-pendIoTime=3", check=False)
+  def put(name, *values):
+    return ioc.run("cavput", "-list=" + ioc.pv(name) + "=" + "\\,".join(map(str, values)), f"-provider={provider}", "-pendIoTime=3",
+                   check=False)
+
+  result = put("waveSHORT", 3, 4, 32767, -32768)
+  assert result.returncode == 0, result.stderr
+  assert _array(ioc, "waveSHORT") == [3, 4, 32767, -32768]
+  result = put("waveSHORT", 5, 6, 40000, 7)
   assert result.returncode != 0
-  assert _array(ioc, "waveSHORT") == [1, 2, 3]
+  assert "40000" in result.stderr and ioc.pv("waveSHORT") in result.stderr
+  assert _array(ioc, "waveSHORT") == [3, 4, 32767, -32768]
+  if provider == "pva":
+    # Channel Access reports an unsigned 16-bit PV as a signed 32-bit one.
+    assert put("waveUSHORT", 1, 65535).returncode == 0
+    assert put("waveUSHORT", 2, 70000).returncode != 0
+    assert put("waveUSHORT", 2, -1).returncode != 0
+    assert _array(ioc, "waveUSHORT") == [1, 65535]
 
 
 def test_cavput_char_array_leaves_scalars_alone(ioc):
