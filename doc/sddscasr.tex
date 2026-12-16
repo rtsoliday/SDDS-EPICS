@@ -59,8 +59,11 @@ waveform elements longer than 39 bytes are truncated.
 Rows whose CAError is \verb+y+, or whose ValueString is \verb+_NoConnection_+ or
 \verb+_NoValueAvailable_+, hold no value for their PV. They are reported and skipped.
 Numbers may be written with a decimal point or an exponent, also for integer PVs.
-Saving large integers can require access to \verb|.RTYP| and \verb|.VAL|.
-For integer waveform writes the program may need \verb|.FTVL| to check the destination range.
+To save all digits of a 64-bit integer the program reads \verb|.RTYP|. If that is not possible, the number is saved as a double.
+For integer waveform writes the program may read \verb|.FTVL|, or the type field of an aSub argument, to check the destination range.
+If the type is unknown, only the range that Channel Access reports is checked.
+If a PV is not connected, or the file has a single value for an array PV, the program names the PV,
+restores the others and ends with exit status 1.
 An integer given for an enumerated PV is a state number if the NumericalEnums parameter
 of the file is nonzero or if {\tt -numerical} is given. Otherwise it is first compared
 with the state labels.

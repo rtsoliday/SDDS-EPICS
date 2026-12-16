@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
   long *waveformLength;
   void **waveformData;
   long *waveformDataType;
+  char **typeField = NULL, (*elementType)[MAX_STRING_SIZE] = NULL;
   long i_arg, i, index;
   int32_t pageCode;
   double pendIOtime = 10.0;
@@ -189,6 +190,13 @@ int main(int argc, char **argv) {
     ca_task_exit();
     exit(1);
   }
+  if (waveforms) {
+    if (!(typeField = calloc(waveforms, sizeof(*typeField))) || !(elementType = calloc(waveforms, sizeof(*elementType))))
+      SDDS_Bomb("memory allocation failure");
+    for (i = 0; i < waveforms; i++)
+      typeField[i] = WaveformTypeField(waveformPV[i], waveformCHID[i], waveformDataType[i], waveformLength[i], waveformData[i]);
+    ReadWaveformTypes(waveforms, typeField, elementType, pendIOtime);
+  }
   for (i = 0; i < waveforms; i++) {
     if (DataTypeToCaType(waveformDataType[i]) == DBR_STRING) {
       char *stringwaveform = NULL;
@@ -207,7 +215,7 @@ int main(int argc, char **argv) {
       free(stringwaveform);
     } else {
       if (!PutWaveformByDataType(waveformPV[i], waveformCHID[i], waveformDataType[i],
-                                 waveformLength[i], waveformData[i])) {
+                                 waveformLength[i], waveformData[i], elementType[i])) {
         ca_task_exit();
         exit(1);
       }
@@ -243,6 +251,8 @@ int main(int argc, char **argv) {
     free(waveformDataType);
     if (waveformCHID)
       free(waveformCHID);
+    free(typeField);
+    free(elementType);
   }
   free_scanargs(&scArg, argc);
   return 0;

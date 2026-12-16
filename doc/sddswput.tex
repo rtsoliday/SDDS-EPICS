@@ -34,7 +34,9 @@ usage: sddswput <inputfile>
     prints an error and exits without setting that PV. For integer inputs
     the program checks the destination range and precision before writing.
     When CA promotes an unsigned or wide integer waveform, the program may
-    need to read \verb|.FTVL| to establish whether a value fits.
+    need to read \verb|.FTVL|, or the type field of an aSub argument, to establish
+    whether a value fits. If the type is unknown, the program checks only the
+    range that Channel Access reports.
 \end{itemize}
 
 \item \textbf{switches:}

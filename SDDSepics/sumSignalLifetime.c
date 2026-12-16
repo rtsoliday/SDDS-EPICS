@@ -22,6 +22,10 @@
  * for them, steps are found in the binned median of the normalized sum signals
  * and each BPM is fitted with a common slope and separate offsets between steps.
  *
+ * A larger common fall of the sum signals is a loss of beam.  Data from before and
+ * after it are never fitted together.  If nearly all of the signal is lost, there
+ * are no updates until the next injection.
+ *
  * The injection period request PV gives the minimum interval between
  * injections.  If no injection is seen within (1+lateFraction) periods of the
  * last update, an update is made anyway from the data accumulated since the
@@ -200,6 +204,9 @@ RUNCONTROL_PARAM rcParam;
 int runControlPing1(void);
 #endif
 void rc_interrupt_handler(void);
+void pingRunControl(void);
+int waitForReplies(double pendIOTime);
+static int exitStatus = 0;
 
 /* Count of termination requests (signals or run control abort); nonzero ends the main loop */
 volatile sig_atomic_t sigint = 0;
@@ -217,6 +224,10 @@ typedef struct
   short stampWarning; /* A warning was printed because the timestamps went back. */
   epicsTimeStamp lastStamp;
   struct dbr_time_double reading;
+  /* Used only for sum signals, by findBeamLoss() */
+  double newSum, newTime;          /* sum of the samples since the last check, and time of the last of them */
+  long newSamples;                 /* number of samples since the last check */
+  double level;                    /* mean of the samples before the last check */
   /* Used only for other (non-sum-signal) PVs */
   char *name, *units;              /* readback name (column-name stem) and units */
   double scale;                    /* scale factor applied to readings */
@@ -264,6 +275,23 @@ typedef struct
   int32_t *binSamples, *binSegment;
 } LIFETIME_RESULT;
 
+/* Search for a common fall of the sum signals that is too fast for a decay */
+#define LOSS_CHECK_INTERVAL 0.5 /* seconds */
+#define LOSS_HISTORY 15         /* number of earlier checks that give the usual rate of change */
+#define LOSS_FRACTION 0.03      /* smallest fall between two checks */
+#define LOST_FRACTION 0.1       /* with less than this part of the signal left, the beam is lost */
+typedef struct
+{
+  double checked;              /* local time of the last check */
+  double sampleTime;           /* time of the samples of the last check */
+  double rate[LOSS_HISTORY];   /* relative changes per second in the last checks */
+  long checks;                 /* number of changes found so far */
+  double start, end;           /* times of samples just before and after the last loss; end is -DBL_MAX if none */
+  double left;                 /* part of the signal that was left after it */
+  short falling;               /* the last check found a loss, which may continue */
+  short lost;                  /* no beam until the next injection */
+} BEAM_LOSS;
+
 static double referenceTime = 0;
 static short useLocalTimeStamps = 0;
 static double maximumTriggerDelay; /* An injection with an IOC timestamp that differs more than this gets the local time */
@@ -286,6 +314,7 @@ void addSample(BPM_DATA *bpm, double t, double S);
 long orderSamples(BPM_DATA *bpm, double t, double tLocal);
 void discardSamplesBefore(BPM_DATA *bpm, long nBPMs, double tStart);
 long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, short everyReading);
+long findBeamLoss(BEAM_LOSS *loss, BPM_DATA *bpm, long nBPMs, double tNow);
 void computeChannelStatistics(BPM_DATA *pv, long nPVs, double tStart, double tEnd);
 long endsWith(char *string, char *suffix);
 long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double tStart, double tEnd, double freshSince,
@@ -334,12 +363,13 @@ int main(int argc, char **argv) {
   BPM_DATA *bpm = NULL;
   SDDS_DATASET SDDSout;
   double startTime = 0, startHour = 0, startDay = 0;
-  double now, nextSampleTime, fitStartTime, lastUpdateTime, lastPingTime, waitTime;
+  double now, nextSampleTime, fitStartTime, lastUpdateTime, waitTime;
   double tInjFirst, tInjLast, injectionCount;
   short injection;
   TRIGGER_DATA triggerNow;
   PERIOD_DATA periodNow;
   LIFETIME_RESULT result;
+  BEAM_LOSS loss;
 #ifdef USE_RUNCONTROL
   unsigned long dummyFlags;
 
@@ -625,7 +655,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: problem doing search for trigger, period, or lifetime PV\n");
     return 1;
   }
-  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
+  if (waitForReplies(pendIOTime) != ECA_NORMAL) {
     long unconnected = 0;
     for (j = 0; j < nBPMs; j++)
       if (ca_state(bpm[j].channelID) != cs_conn) {
@@ -666,7 +696,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: problem doing search for %s\n", extra.PV[j]);
         return 1;
       }
-    if (ca_pend_io(pendIOTime) != ECA_NORMAL)
+    if (waitForReplies(pendIOTime) != ECA_NORMAL)
       for (j = 0; j < extra.n; j++)
         if (ca_state(extra.channelID[j]) != cs_conn)
           fprintf(stderr, "Warning: extra PV %s not connected; 0 will be logged until it connects\n", extra.PV[j]);
@@ -708,7 +738,9 @@ int main(int argc, char **argv) {
   if (diagnosticFile)
     setupDiagnosticFile(&SDDSdiag, diagnosticFile, unitsOption[unitsCode]);
 
-  fitStartTime = lastUpdateTime = lastPingTime = nextSampleTime = relativeTimeNow();
+  fitStartTime = lastUpdateTime = nextSampleTime = relativeTimeNow();
+  memset(&loss, 0, sizeof(loss));
+  loss.start = loss.end = -DBL_MAX;
 
   while (!sigint) {
     now = relativeTimeNow();
@@ -718,6 +750,11 @@ int main(int argc, char **argv) {
       if (nOther)
         readSignals(other, nOther, pendIOTime, &errors, 1);
       caErrors += errors;
+      if (sigint)
+        break;
+      tFitStart = loss.end;
+      if (findBeamLoss(&loss, bpm, nBPMs, relativeTimeNow()) && tFitStart + stepBinWidth > fitStartTime)
+        fitStartTime = tFitStart + stepBinWidth; /* only the last loss is kept in loss */
       discardSamplesBefore(bpm, nBPMs, now - maximumFitInterval);
       discardSamplesBefore(other, nOther, now - maximumFitInterval);
       nextSampleTime += sampleInterval;
@@ -725,12 +762,9 @@ int main(int argc, char **argv) {
         nextSampleTime = now + sampleInterval;
     }
 
-#ifdef USE_RUNCONTROL
-    if (rcParam.PV && now - lastPingTime >= rcParam.pingInterval) {
-      runControlPing1();
-      lastPingTime = now;
-    }
-#endif
+    pingRunControl();
+    if (sigint)
+      break; /* abort or timeout: publish nothing more */
 
     takeTriggerAndPeriod(&triggerNow, &periodNow);
     if (triggerNow.reconnected) {
@@ -753,8 +787,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Warning: %ld injections seen since last update\n", triggerNow.pending);
       tFitStart = fitStartTime;
       tFitEnd = tInjFirst - guard;
+      if (loss.end >= tFitEnd) {
+        /* The last loss is at or after this injection, but may have begun before it. */
+        if (loss.start < tFitEnd)
+          tFitEnd = loss.start;
+      } else if (loss.end + stepBinWidth > tFitStart)
+        tFitStart = loss.end + stepBinWidth;
       computeChannelStatistics(other, nOther, tFitStart, tFitEnd);
-      if (computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd, lastUpdateTime,
+      if (!(loss.lost && loss.end < tFitEnd) &&
+          computeLifetime(&result, bpm, nBPMs, tFitStart, tFitEnd, lastUpdateTime,
                           minimumSamples, minimumBPMs, minimumSum, unitsFactor[unitsCode],
                           stepThreshold, stepBinWidth)) {
         step++;
@@ -763,6 +804,8 @@ int main(int argc, char **argv) {
         if (verbose)
           fprintf(stderr, "Injection %.0f: insufficient fresh data for lifetime update\n", injectionCount);
       }
+      if (loss.lost && loss.end <= tInjLast)
+        loss.lost = loss.falling = 0;
       fitStartTime = tInjLast + holdoff;
       discardSamplesBefore(bpm, nBPMs, fitStartTime);
       discardSamplesBefore(other, nOther, fitStartTime);
@@ -770,11 +813,14 @@ int main(int argc, char **argv) {
     } else if (!triggerNow.initialized) {
       /* The trigger PV is disconnected, so data could span an injection: no update */
       injection = -2;
-    } else if (periodNow.valid && periodNow.value > 0 && now - lastUpdateTime >= periodNow.value * (1 + lateFraction)) {
+    } else if (!loss.lost && periodNow.valid && periodNow.value > 0 &&
+               now - MAX(lastUpdateTime, loss.end) >= periodNow.value * (1 + lateFraction)) {
       /* No injection when expected: update from data accumulated since the last injection */
       injectionCount = triggerNow.count;
       if (fitStartTime < now - maximumFitInterval)
         fitStartTime = now - maximumFitInterval;
+      if (fitStartTime < loss.end + stepBinWidth)
+        fitStartTime = loss.end + stepBinWidth;
       tFitStart = fitStartTime;
       tFitEnd = now;
       computeChannelStatistics(other, nOther, tFitStart, tFitEnd);
@@ -799,13 +845,15 @@ int main(int argc, char **argv) {
                 result.meanSamples, result.steps);
       if (lifetimePV) {
         if (ca_put(DBR_DOUBLE, lifetimeCHID, &result.lifetime) != ECA_NORMAL ||
-            ca_pend_io(pendIOTime) != ECA_NORMAL) {
+            waitForReplies(pendIOTime) != ECA_NORMAL) {
           fprintf(stderr, "Warning: problem writing to %s\n", lifetimePV);
           caErrors++;
         }
       }
       if (extra.n) {
-        long errors = ReadScalarValues(extra.PV, NULL, extra.scale, extra.value, extra.n, extra.channelID, pendIOTime);
+        long errors;
+        pingRunControl(); /* ReadScalarValues() can wait for pendIOTime */
+        errors = ReadScalarValues(extra.PV, NULL, extra.scale, extra.value, extra.n, extra.channelID, pendIOTime);
         caErrors += errors < 0 ? extra.n : errors;
       }
       {
@@ -846,7 +894,7 @@ int main(int argc, char **argv) {
   }
   free(other);
   free_scanargs(&s_arg, argc);
-  return 0;
+  return exitStatus;
 }
 
 /**
@@ -1090,8 +1138,9 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
     }
     requested[j] = 1;
   }
-  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
-    fprintf(stderr, "Warning: problem reading %s\n", everyReading ? "other input PVs" : "sum signals");
+  if (waitForReplies(pendIOTime) != ECA_NORMAL) {
+    if (!sigint)
+      fprintf(stderr, "Warning: problem reading %s\n", everyReading ? "other input PVs" : "sum signals");
     (*caErrors)++;
     free(requested);
     return 0;
@@ -1120,10 +1169,95 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
     if (!orderSamples(bpm + j, t, tLocal))
       continue;
     addSample(bpm + j, t, bpm[j].reading.value);
+    bpm[j].newSum += bpm[j].reading.value;
+    bpm[j].newTime = t;
+    bpm[j].newSamples++;
     nNew++;
   }
   free(requested);
   return nNew;
+}
+
+/**
+ * @brief Finds a fall of the sum signals that is common to the BPMs and too fast for a decay.
+ *
+ * The steps that computeLifetime() corrects are small: it fits the same slope before and
+ * after a step, which is wrong if a part of the beam is lost.  This function compares the
+ * mean of the new samples of each BPM with the mean at the last check.  The median of
+ * these ratios over the BPMs must not fall by more than LOSS_FRACTION and more than ten
+ * times as fast as usual.  With samples from less than half of the BPMs it waits, so a
+ * single BPM has no effect, and slow BPMs are not missed.
+ *
+ * @param loss  State of the search.  It returns the times of the last loss.
+ * @param tNow  Local time.
+ * @return 1 if a new loss was found, 0 otherwise.  A loss that continues is the same loss.
+ */
+long findBeamLoss(BEAM_LOSS *loss, BPM_DATA *bpm, long nBPMs, double tNow) {
+  static double *ratio = NULL, *sampleTime = NULL;
+  static long maxBPMs = 0;
+  long j, nValid = 0, nNew = 0, nRatios = 0;
+  double interval = tNow - loss->checked, lastSampleTime = loss->sampleTime;
+  double left, limit = 0.5, mean;
+
+  if (interval < 0)
+    loss->checked = tNow; /* the clock went back */
+  for (j = 0; j < nBPMs; j++) {
+    nValid += bpm[j].readingValid;
+    nNew += bpm[j].newSamples > 0;
+  }
+  if (interval < LOSS_CHECK_INTERVAL || nNew == 0 || nNew < (nValid + 1) / 2)
+    return 0;
+  if (nBPMs > maxBPMs) {
+    ratio = trealloc(ratio, sizeof(*ratio) * nBPMs);
+    sampleTime = trealloc(sampleTime, sizeof(*sampleTime) * nBPMs);
+    maxBPMs = nBPMs;
+  }
+  for (j = nNew = 0; j < nBPMs; j++) {
+    if (!bpm[j].newSamples)
+      continue;
+    mean = bpm[j].newSum / bpm[j].newSamples;
+    if (bpm[j].level > 0 && isfinite(mean / bpm[j].level))
+      ratio[nRatios++] = mean / bpm[j].level;
+    sampleTime[nNew++] = bpm[j].newTime;
+    bpm[j].level = mean;
+    bpm[j].newSum = bpm[j].newSamples = 0;
+  }
+  loss->checked = tNow;
+  compute_median(&loss->sampleTime, sampleTime, nNew);
+  if (nRatios < (nNew + 1) / 2)
+    return 0;
+  compute_median(&left, ratio, nRatios);
+
+  if (loss->checks >= 3) {
+    compute_median(&limit, loss->rate, MIN(loss->checks, LOSS_HISTORY));
+    limit = MIN(0.5, MAX(LOSS_FRACTION, 10 * limit * interval));
+  }
+  loss->rate[loss->checks++ % LOSS_HISTORY] = fabs(1 - left) / interval;
+
+  if (loss->lost)
+    return 0;
+  if (1 - left <= limit) {
+    loss->falling = 0;
+    return 0;
+  }
+  if (loss->falling) {
+    loss->left *= left;
+    loss->end = loss->sampleTime;
+  } else {
+    loss->left = left;
+    loss->start = lastSampleTime;
+    loss->end = loss->sampleTime;
+  }
+  if (loss->left < LOST_FRACTION) {
+    loss->lost = 1;
+    fprintf(stderr, "Warning: the beam was lost; no lifetime updates until the next injection\n");
+  } else if (!loss->falling)
+    fprintf(stderr, "Warning: the sum signals fell by %.0f%% in %.1f s; fits use only later data\n",
+            100 * (1 - left), interval);
+  if (loss->falling)
+    return 0;
+  loss->falling = 1;
+  return 1;
 }
 
 /**
@@ -1386,6 +1520,9 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
     /* Keep the full fit window, but never republish an unchanged sample set.
        Check the last in-window timestamp, not a reading past the guard. */
     if (!bpm[j].readingValid || bpm[j].t[k1[j] - 1] < freshSince)
+      continue;
+    /* The mean of a long window can still be high when the signal is gone. */
+    if (bpm[j].S[k1[j] - 1] <= minimumSum)
       continue;
     for (k = k0[j]; k < k1[j]; k++)
       meanS[j] += bpm[j].S[k];
@@ -1817,6 +1954,45 @@ void rc_interrupt_handler(void) {
   ca_context_destroy();
 }
 
+/**
+ * @brief Pings the run control record if it is time to do so.
+ *
+ * If the record requests an abort or has timed out, this ends the main loop.
+ */
+void pingRunControl(void) {
+#ifdef USE_RUNCONTROL
+  static double lastPingTime = -DBL_MAX;
+  double now = relativeTimeNow();
+  if (rcParam.PV && !sigint && (now - lastPingTime >= rcParam.pingInterval || now < lastPingTime)) {
+    runControlPing1();
+    lastPingTime = now;
+  }
+#endif
+}
+
+/**
+ * @brief Does the same as ca_pend_io(), and pings the run control record during the wait.
+ *
+ * The run control record would otherwise time out when an IOC does not answer.
+ * A signal or an abort request ends the wait.
+ *
+ * @return ECA_NORMAL, or ECA_TIMEOUT if there are requests without a reply.
+ */
+int waitForReplies(double pendIOTime) {
+  double start = relativeTimeNow(), elapsed;
+  ca_flush_io();
+  while (ca_test_io() == ECA_IOINPROGRESS) {
+    elapsed = relativeTimeNow() - start;
+    if (sigint || elapsed >= pendIOTime || elapsed < 0) {
+      ca_pend_io(0.001); /* forget the requests that are outstanding */
+      return ECA_TIMEOUT;
+    }
+    ca_pend_event(0.002);
+    pingRunControl();
+  }
+  return ECA_NORMAL;
+}
+
 #ifdef USE_RUNCONTROL
 /* returns value from same list of statuses as other runcontrol calls */
 int runControlPing1(void) {
@@ -1830,6 +2006,7 @@ int runControlPing1(void) {
     fprintf(stderr, "Run control application timed out.\n");
     strcpy(rcParam.message, "Application timed-out");
     runControlLogMessage(rcParam.handle, rcParam.message, MAJOR_ALARM, &(rcParam.rcInfo));
+    exitStatus = 1;
     sigint = 1;
     break;
   case RUNCONTROL_OK:

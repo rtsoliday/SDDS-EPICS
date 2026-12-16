@@ -3148,7 +3148,7 @@ void setupActionLimitFile(LIMITS *action) {
 
   if (action->file) {
     if (action->searchPath) {
-      if (SDDS_InitializeInputFromSearchPath(&actionLimitPage, action->file)) {
+      if (!SDDS_InitializeInputFromSearchPath(&actionLimitPage, action->file)) {
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         FreeEverything();
         exit(1);

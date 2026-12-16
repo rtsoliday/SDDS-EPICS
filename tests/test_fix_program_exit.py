@@ -60,8 +60,8 @@ def test_restore_of_a_scalar_to_an_empty_waveform_ends(ioc, tmp_path):
   ioc.start()
   snapshot = _sdds(tmp_path / "snapshot.sdds", SNAPSHOT, [(("Absolute",), [(ioc.pv("waveDOUBLE"), "-", "1.5", "n")])],
                    [("SnapType", "string")])
-  result = ioc.run("sddspvasaverestore", snapshot, "-restore", "-pendIOTime=3", timeout=LIMIT)
-  assert "not restored" in result.stderr
+  result = ioc.run("sddspvasaverestore", snapshot, "-restore", "-pendIOTime=3", check=False, timeout=LIMIT)
+  assert result.returncode == 1 and "not restored" in result.stderr
 
 
 # --- Control laws with -postChangeExecution -----------------------------------------------------

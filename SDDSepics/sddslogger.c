@@ -513,6 +513,13 @@ static char *AuxiliaryColumnNames[NAuxiliaryColumnNames] = {
   "CAerrors",
 };
 
+/* Columns that only a logger with -dataStrobePV writes */
+#define NStrobeColumnNames 2
+static char *StrobeColumnNames[NStrobeColumnNames] = {
+  "TimeWS",
+  "MissedStrobes",
+};
+
 long ReadScalarValuesModified(INPUTFILENAME *input, long numFiles, double pendIOTime);
 void AverageSamples(INPUTFILENAME *input);
 void ClearSamples(INPUTFILENAME *input);
@@ -531,7 +538,8 @@ void openOutputFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILE
                     long appendToPage, long recover, long Precision, long flushInterval, long datastrobeUsed,
                     long disconnect, long minimal, short highTimePrecision, int64_t *firstRow);
 void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input,
-                         long appendToPage, long recover, long flushInterval, long disconnect, int64_t *firstRow);
+                         long appendToPage, long recover, long flushInterval, long strobeColumns, long disconnect,
+                         int64_t *firstRow);
 void startMonitorFile(SDDS_DATASET *output_page, char *outputfile, long Precision,
                       long n_variables, char **ReadbackNames, char **DeviceNames, char **ReadbackUnits,
                       double *StartTime, double *StartDay, double *StartHour, double *StartJulianDay,
@@ -2345,7 +2353,8 @@ void openOutputFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILE
   char *TimeStamp;
 
   if (append && fexists(output->filename)) {
-    appendToMonitorFile(output_page, output, input, appendToPage, recover, flushInterval, disconnect, firstRow);
+    appendToMonitorFile(output_page, output, input, appendToPage, recover, flushInterval, datastrobeUsed && !minimal,
+                        disconnect, firstRow);
   } else {
     startMonitorFile(output_page, output->filename, Precision, input->n_variables,
                      input->ReadbackNames, input->DeviceNames, input->ReadbackUnits, &output->StartTime,
@@ -2373,10 +2382,12 @@ void openOutputFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILE
  *
  * Ends the program, leaving the file unchanged, if the columns do not match the input file.
  *
+ * @param strobeColumns Nonzero if each row has the time of the workstation and the number of missed strobes.
  * @param firstRow Returns the index of the first new row in the current page.
  */
 void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPUTFILENAME *input,
-                         long appendToPage, long recover, long flushInterval, long disconnect, int64_t *firstRow) {
+                         long appendToPage, long recover, long flushInterval, long strobeColumns, long disconnect,
+                         int64_t *firstRow) {
   SDDS_DATASET original_page;
   const char *parameters[] = {"PageTimeStamp", NULL};
   char **ColumnNames, *TimeStamp;
@@ -2405,9 +2416,16 @@ void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPU
       exit(1);
     }
   }
+  for (j = 0; strobeColumns && j < NStrobeColumnNames; j++) {
+    if (-1 == match_string(StrobeColumnNames[j], ColumnNames, NColumnNames, EXACT_MATCH)) {
+      printf("Output file doesn't have the column %s, because it was not started with -dataStrobePV.\n", StrobeColumnNames[j]);
+      exit(1);
+    }
+  }
   for (j = 0; j < NColumnNames; j++) {
     if (-1 == match_string(ColumnNames[j], input->ReadbackNames, input->n_variables, EXACT_MATCH) &&
-        -1 == match_string(ColumnNames[j], AuxiliaryColumnNames, NAuxiliaryColumnNames, EXACT_MATCH)) {
+        -1 == match_string(ColumnNames[j], AuxiliaryColumnNames, NAuxiliaryColumnNames, EXACT_MATCH) &&
+        !(strobeColumns && -1 != match_string(ColumnNames[j], StrobeColumnNames, NStrobeColumnNames, EXACT_MATCH))) {
       printf("Column %s in output doesn't match any ReadbackName value "
              "in input file.\n",
              ColumnNames[j]);
@@ -2427,7 +2445,7 @@ void appendToMonitorFile(SDDS_DATASET *output_page, OUTPUTFILENAME *output, INPU
   *firstRow = 0;
   if (appendToPage) {
     if (!SDDS_Terminate(&original_page) ||
-        !SDDS_InitializeAppendToPage(output_page, output->filename, 1, firstRow))
+        !SDDS_InitializeAppendToPage(output_page, output->filename, flushInterval, firstRow))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   } else {
     if (!SDDS_InitializeAppend(output_page, output->filename) ||

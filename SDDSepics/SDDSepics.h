@@ -235,7 +235,9 @@ long SetValues(SDDS_TABLE *page, long row, char **ReadbackName, double *value, l
 long SetValuesFromIndex(SDDS_DATASET *page, long row, long *ReadbackIndex, double *values, long n_variables, long Precision);
 long DataTypeToCaType(long dataType);
 void ConvertCaWaveform(void *data, long dataType, long length);
-long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data);
+char *WaveformTypeField(char *PV, chid cid, long dataType, long length, void *data);
+void ReadWaveformTypes(long count, char **typeField, char (*type)[MAX_STRING_SIZE], double timeout);
+long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data, const char *elementType);
 long CaTypeToDataType(long caType);
 
 /* Finding out which values got no reply after ca_pend_io() */

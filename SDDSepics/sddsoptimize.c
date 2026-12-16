@@ -2005,20 +2005,33 @@ static long runVarScript(double *pValue) {
   return ok;
 }
 
+/**
+ * @brief Tells if a line has the word "error", in uppercase or lowercase letters.
+ */
+static long hasErrorMessage(const char *line) {
+  char lower[1024];
+  size_t i;
+
+  for (i = 0; line[i] && i < sizeof(lower) - 1; i++)
+    lower[i] = tolower((unsigned char)line[i]);
+  lower[i] = '\0';
+  return strstr(lower, "error") != NULL;
+}
+
 double localfunc(double *pValue, long *invalid) {
-  int i, nondigit = 0, sciFlag = 0, plusFlag = 0, minusFlag = 0, length = 0, periodFlag = 0, caErrors = 0;
+  int i, nondigit = 0, sciFlag = 0, plusFlag = 0, minusFlag = 0, periodFlag = 0, caErrors = 0;
+  long scriptError;
 #ifdef _WIN32
-  FILE *f_tmp;
   char *tmpfile;
 #endif
   double sum = 0.0, ave = 0.0;
   FILE *handle;
-  char message[1024];
-  char *message1, *lmessage1, *comd;
+  char message[1024], moreOutput[1024];
+  char *message1, *comd;
   /*for (i=0;i<variables;i++)
     fprintf(stderr,"%s=%f,",PVName[i],pValue[i]);
     fprintf(stderr,"\n\n"); */
-  message1 = lmessage1 = comd = NULL;
+  message1 = comd = NULL;
   handle = NULL;
   *invalid = 0;
 #ifdef _WIN32
@@ -2162,20 +2175,12 @@ double localfunc(double *pValue, long *invalid) {
       fflush(stdout);
     }
     system(comd);
-    if (!(f_tmp = fopen(tmpfile, "r"))) {
+    free(comd);
+    if (!(handle = fopen(tmpfile, "r"))) {
+      *invalid = 1;
       fprintf(stderr, "Error in opening file %s.\n", tmpfile);
       exit(1);
     }
-    if (!fgets(message, sizeof(message), f_tmp)) {
-      *invalid = 1;
-      fclose(f_tmp);
-      SDDS_Bomb("Error: no data get from measure script file");
-    }
-    *invalid = 0;
-    fclose(f_tmp);
-    remove(tmpfile);
-    free(tmpfile);
-    tmpfile = NULL;
 #else
     strcat(comd, " 2> /dev/stdout");
 
@@ -2199,84 +2204,70 @@ double localfunc(double *pValue, long *invalid) {
       *invalid = 1;
       SDDS_Bomb("Error: popen call failed");
     }
-    if (feof(handle)) {
-      *invalid = 1;
-      SDDS_Bomb("Error: no data returned from popen call");
-    }
-    if (!fgets(message, sizeof(message), handle)) {
-      pclose(handle);
-      SDDS_Bomb("can not read data from popen call!\n");
-    }
+#endif
+    /* The first line is the value or an error message. The lines after an error message belong to it.
+       Read them all before the handle is closed, so that the script can end. */
+    if (!fgets(message, sizeof(message), handle))
+      message[0] = '\0';
+    if ((scriptError = hasErrorMessage(message)))
+      fprintf(stderr, "script \"%s\" returns error message:\n%s", param->measScript, message);
+    while (fgets(moreOutput, sizeof(moreOutput), handle))
+      if (scriptError)
+        fputs(moreOutput, stderr);
+#ifdef _WIN32
+    fclose(handle);
+    remove(tmpfile);
+    free(tmpfile);
+    tmpfile = NULL;
+#else
     pclose(handle);
 #endif
-    if (!(message1 = strtok(message, "\n")))
-      SDDS_Bomb("empty output of the script!");
-    length = strlen(message1);
-    /*different script may output different combinations of uppercase and lowercase of
-      "error", to catch all kinds of string "error": transfer the message1 string to 
-      lowercase and then compare it with "error" */
-    lmessage1 = malloc(sizeof(*lmessage1) * (length + 1));
-    for (i = 0; i < length; i++)
-      lmessage1[i] = tolower(message1[i]);
-    lmessage1[length] = '\0';
-    if (!strstr(lmessage1, "error")) {
-      for (i = 0; i < strlen(message1); i++) {
-        if (lmessage1[i] == 'e') {
-          sciFlag++;
-          continue;
-        }
-        if (lmessage1[i] == '-') { /*scientific notation might be -2.00e-3 */
-          minusFlag++;
-          continue;
-        }
-        if (lmessage1[i] == '+') { /* scientific notation might be 2.00e+3 */
-          plusFlag++;
-          continue;
-        }
-        if (lmessage1[i] == '.') { /* float numbers can contain periods like 2.00*/
-          periodFlag++;
-          continue;
-        }
-        if (!isdigit(lmessage1[i]))
-          nondigit = 1; /*at least one character is not a digit or -, +, e, .*/
-      }
-      if (nondigit || (sciFlag > 1) || (minusFlag > 2) || (plusFlag > 1) || (periodFlag > 1)) {
-        fprintf(stderr, "measScript output: %s\n", message);
-        SDDS_Bomb("Unrecognized output from script");
-        *invalid = 1;
-        exit(1);
-      }
-      *invalid = 0;
-      ave = strtod(message1, NULL);
-      if (param->maximize)
-        ave = -ave;
-      free(lmessage1);
-      param->count++;
-      /*
-        if (param->count>param->nEvalMax && simplex) {
-        fprintf(stderr, "warning: maximum number of iterations exceeded---terminating.\n");
-        simplexMinAbort(1);
-        }
-      */
-    } else {
-      fprintf(stderr, "script \"%s\" returns error message:\n", param->measScript);
-      while (message1 != NULL) {
-        fprintf(stderr, "%s\n", message1);
-        message1 = strtok(NULL, "\n");
-      }
-      while (fgets(message, sizeof(message), handle) != NULL) {
-        message1 = strtok(message, "\n");
-        while (message1 != NULL) {
-          fprintf(stderr, "%s\n", message1);
-          message1 = strtok(NULL, "\n");
-        }
-      }
+    if (scriptError) {
+      /* rc_interrupt_handler returns the variables to their best values */
       *invalid = 1;
-      pclose(handle);
-      free(message1);
       exit(1);
     }
-    
+    if (!(message1 = strtok(message, "\n"))) {
+      *invalid = 1;
+      SDDS_Bomb("empty output of the script!");
+    }
+    for (i = 0; message1[i]; i++) {
+      switch (tolower((unsigned char)message1[i])) {
+      case 'e':
+        sciFlag++;
+        break;
+      case '-': /*scientific notation might be -2.00e-3 */
+        minusFlag++;
+        break;
+      case '+': /* scientific notation might be 2.00e+3 */
+        plusFlag++;
+        break;
+      case '.': /* float numbers can contain periods like 2.00*/
+        periodFlag++;
+        break;
+      default:
+        if (!isdigit((unsigned char)message1[i]))
+          nondigit = 1; /*at least one character is not a digit or -, +, e, .*/
+        break;
+      }
+    }
+    if (nondigit || (sciFlag > 1) || (minusFlag > 2) || (plusFlag > 1) || (periodFlag > 1)) {
+      *invalid = 1;
+      fprintf(stderr, "measScript output: %s\n", message);
+      SDDS_Bomb("Unrecognized output from script");
+    }
+    *invalid = 0;
+    ave = strtod(message1, NULL);
+    if (param->maximize)
+      ave = -ave;
+    param->count++;
+    /*
+      if (param->count>param->nEvalMax && simplex) {
+      fprintf(stderr, "warning: maximum number of iterations exceeded---terminating.\n");
+      simplexMinAbort(1);
+      }
+    */
+
     /*run tests again after the script running*/
     if (param->verbose) {
       fprintf(stdout, "the script value is %le now\n", ave);

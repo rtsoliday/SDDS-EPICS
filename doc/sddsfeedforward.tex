@@ -95,8 +95,9 @@ one optional one:
     \item {\tt MinimumValue}, {\tt MaximumValue} --- Required floating-point columns, defining
                 a valid range for corresponding PVs.  It is an error if
                 {\tt MinimumValue} $>$ {\tt MaximumValue}.
-    \item {\tt SleepTime} --- Optional floating-point column, specifying sleep (or pause) time before
-                attempting another test.
+    \item {\tt SleepTime} --- Optional floating-point column, specifying sleep (or pause) time in seconds before
+                attempting another test. If several tests fail, the longest of their times is used. A time
+                that is shorter than the interval has no effect.
   \end{itemize}
 \end{itemize}
 
@@ -116,7 +117,8 @@ one optional one:
         readback values, giving the number of readings to average and the interval in seconds
         between the readbacks.
   \item {\tt advance=<seconds>} --- Advance the readback value by the given number of seconds based on the observed ramp.
-        This needs an interval above 0.
+        This needs an interval above 0. After a failed test, the ramp is computed with the real time
+        since the previous readings, which can be longer than the interval.
   \item {\tt testValues=<file>} --- An SDDS file containing minimum and maximum values
         of PV's specifying a range outside of which the feedforward
         is temporarily suspended. The contents of the file are

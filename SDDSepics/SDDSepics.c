@@ -914,19 +914,88 @@ void ConvertCaWaveform(void *data, long dataType, long length) {
 }
 
 /**
+ * @brief Tells whether an integer fits only some of the types that a PV may have.
+ *
+ * CA presents USHORT as LONG, and ULONG, INT64 and UINT64 as DOUBLE.
+ */
+static long WaveformTypeMatters(long destination, double value) {
+  return (destination == DBF_LONG && (value < 0 || value > UINT16_MAX)) ||
+    (destination == DBF_DOUBLE && (value < 0 || value > UINT32_MAX));
+}
+
+/**
+ * @brief Names the field with the element type of a PV if PutWaveformByDataType() needs it.
+ *
+ * @return The name for ReadWaveformTypes(), or NULL if the type does not matter for
+ *         these values or no field is known to hold it.
+ */
+char *WaveformTypeField(char *PV, chid cid, long dataType, long length, void *data) {
+  long i, destination = ca_field_type(cid);
+  double value;
+  for (i = 0; i < length; i++) {
+    switch (dataType) {
+    case SDDS_SHORT:
+      value = ((int16_t *)data)[i];
+      break;
+    case SDDS_LONG:
+      value = ((int32_t *)data)[i];
+      break;
+    case SDDS_USHORT:
+      value = ((unsigned short *)data)[i];
+      break;
+    case SDDS_ULONG:
+      value = ((uint32_t *)data)[i];
+      break;
+    case SDDS_LONG64:
+      value = (double)((int64_t *)data)[i];
+      break;
+    case SDDS_ULONG64:
+      value = (double)((uint64_t *)data)[i];
+      break;
+    default:
+      return NULL;
+    }
+    if (WaveformTypeMatters(destination, value))
+      return caElementTypeName(PV);
+  }
+  return NULL;
+}
+
+/**
+ * @brief Reads the element types of PVs and frees the names from WaveformTypeField().
+ *
+ * Call this before the first put.  It waits for replies, and an earlier put that an IOC
+ * refuses ends the program during this wait, before the PVs after it are set.
+ * A type that cannot be read is empty.
+ */
+void ReadWaveformTypes(long count, char **typeField, char (*type)[MAX_STRING_SIZE], double timeout) {
+  long i, needed = 0;
+  for (i = 0; i < count; i++) {
+    type[i][0] = 0;
+    needed += typeField[i] != NULL;
+  }
+  if (needed)
+    caReadTexts(count, typeField, type, timeout);
+  for (i = 0; i < count; i++) {
+    free(typeField[i]);
+    typeField[i] = NULL;
+  }
+}
+
+/**
  * @brief Sends an array of any numeric SDDS type to a PV with ca_array_put().
  *
  * Channel Access has no unsigned, 64-bit integer or long double types, so those
  * are sent as double.  Nothing is sent if an integer would not arrive unchanged:
  * a double holds integers exactly only up to 2^53, and the PV's own type may be
- * smaller.
+ * smaller.  elementType is the type from ReadWaveformTypes().  If it is empty, the
+ * type is unknown, and only the type that Channel Access reports is checked.
  *
  * @return 1 on success, 0 on failure after printing the reason.
  */
-long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data) {
+long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data, const char *elementType) {
   double *converted, lower = -DBL_MAX, upper = DBL_MAX;
   long destination = ca_field_type(cid);
-  char native[MAX_STRING_SIZE] = "";
   long i, exact = 1, isInteger = 1, status;
 
   switch (dataType) {
@@ -1010,18 +1079,12 @@ long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void 
       fprintf(stderr, "error: element %ld of the waveform for %s (%.0f) is outside the range of the PV; not set\n", i, PV, converted[i]);
       exact = 0;
     }
-    /* CA promotes USHORT to LONG and ULONG, INT64 and UINT64 to DOUBLE.
-       Query FTVL only when the element falls outside their common range. */
-    if (exact && isInteger &&
-        ((destination == DBF_LONG && (converted[i] < 0 || converted[i] > UINT16_MAX)) ||
-         (destination == DBF_DOUBLE && (converted[i] < 0 || converted[i] > UINT32_MAX)))) {
-      if ((!native[0] && !caRecordText(PV, ".FTVL", native, 1.0)) ||
-          (destination == DBF_LONG && strcmp(native, "LONG")) ||
-          (destination == DBF_DOUBLE && strcmp(native, "DOUBLE") &&
-           (strcmp(native, "INT64") || converted[i] < -9223372036854775808.0 || converted[i] >= 9223372036854775808.0) &&
-           (strcmp(native, "UINT64") || converted[i] < 0 || converted[i] >= 18446744073709551616.0))) {
-        fprintf(stderr, "error: cannot represent element %ld of %s (%.0f) as %s\n", i, PV, converted[i],
-                native[0] ? native : "an unknown waveform type");
+    if (exact && isInteger && elementType[0] && WaveformTypeMatters(destination, converted[i])) {
+      if ((destination == DBF_LONG && strcmp(elementType, "LONG")) ||
+          (destination == DBF_DOUBLE && strcmp(elementType, "DOUBLE") &&
+           (strcmp(elementType, "INT64") || converted[i] < -9223372036854775808.0 || converted[i] >= 9223372036854775808.0) &&
+           (strcmp(elementType, "UINT64") || converted[i] < 0 || converted[i] >= 18446744073709551616.0))) {
+        fprintf(stderr, "error: cannot represent element %ld of %s (%.0f) as %s\n", i, PV, converted[i], elementType);
         exact = 0;
       }
     }

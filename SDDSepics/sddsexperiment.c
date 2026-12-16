@@ -1898,7 +1898,8 @@ void set_variable_values(COUNTER *counter, long counters, long flags, long allow
     fprintf(FPINFO, "Done with substeps\n");
     fflush(FPINFO);
 #endif
-    for (j = 0; j < counter[i].Variables; j++) {
+    /* A dry run does not change the PVs, so the readbacks do not go to the setpoints */
+    for (j = 0; !(flags & FL_DRY_RUN) && j < counter[i].Variables; j++) {
       if (counter[i].VariableData[j]->VariableSpec.is_knob) {
 	check_knob_settings(&(counter[i].VariableData[j]->knob),
 			    counter[i].VariableData[j]->VariableSpec.readback_tolerance,

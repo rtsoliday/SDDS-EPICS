@@ -111,7 +111,7 @@ typedef struct
   long step, steps;              /* present step, total number of steps to do */
   long dryRun;                   /* for testing */
   double interval;               /* time to wait between corrections, in seconds: without the time for averaging */
-  double correctionInterval;     /* interval in seconds from one correction to the next */
+  double correctionInterval;     /* interval in seconds from the previous readings to the present ones */
   double elapsedTime, epochTime; /* in seconds */
   long verbose, offsetOnly;
   double advance;
@@ -313,7 +313,8 @@ int main(int argc, char **argv)
   long firstPass = 1;
   /*  double *actuatorValueOffset = NULL;*/
   double pendIOtime = 10.0;
-  double interval;
+  double interval, nominalInterval, readTime = 0, previousReadTime;
+  long testFailed = 0;
   long actuatorValueChange = 0;
   char *commandline_option[COMMANDLINE_OPTIONS] = {
     "interval",
@@ -506,7 +507,7 @@ Link date: "__DATE__
     fprintf(stderr, "-advance needs an -interval above 0.\n");
     return (1);
   }
-  loopParam.correctionInterval = loopParam.interval;
+  loopParam.correctionInterval = nominalInterval = loopParam.interval;
   if (aveParam.n > 1) {
     if (loopParam.interval < (aveParam.n - 1) * aveParam.interval) {
       fprintf(stderr, "Time interval between corrections (%e) is too short for the averaging requested (%ldx%e).\n", loopParam.interval, (aveParam.n - 1), aveParam.interval);
@@ -596,6 +597,11 @@ Link date: "__DATE__
     loopParam.elapsedTime = (loopParam.epochTime = getTimeInSecs()) - startTime;
     if (ReadEnablePVValues(&sdds2dfeedforwardGlobal->enablePVData, &aveParam, !loopParam.step, &loopParam, pendIOtime))
       SDDS_Bomb("Error in reading values of feedforward enable pvs.!");
+    /* The pause after a failed test can be longer than the interval, and the change since then too */
+    previousReadTime = readTime;
+    readTime = getTimeInSecs();
+    loopParam.correctionInterval = testFailed ? MAX(nominalInterval, readTime - previousReadTime) : nominalInterval;
+    testFailed = 0;
     getControlDataValues(&sdds2dfeedforwardGlobal->readback1Data, &aveParam, !loopParam.step, &loopParam, pendIOtime);
     getControlDataValues(&sdds2dfeedforwardGlobal->readback2Data, &aveParam, !loopParam.step, &loopParam, pendIOtime);
     getControlDataValues(&sdds2dfeedforwardGlobal->actuatorData, NULL, !loopParam.step, &loopParam, pendIOtime);
@@ -620,7 +626,8 @@ Link date: "__DATE__
         prevOutOfRange = outOfRange;
 
         outOfRange = sdds2dfeedforward_checkOutOfRange(&sdds2dfeedforwardGlobal->testConditions, &backoffParam, &loopParam, timeOfDay, pendIOtime);
-        operate_runcontrol(outOfRange, prevOutOfRange, "Out-of-range test variables(s)", caWriteError,
+        testFailed = outOfRange != 0;
+        operate_runcontrol(prevOutOfRange, outOfRange, "Out-of-range test variables(s)", caWriteError,
                            &loopParam, &backoffParam);
       }
       if (!outOfRange) {
@@ -847,17 +854,14 @@ Link date: "__DATE__
     /********************************
        * pause for iteration interval *
        ********************************/
+    interval = testFailed ? MAX(sdds2dfeedforwardGlobal->testConditions.longestSleep, loopParam.interval) : loopParam.interval;
 #ifdef USE_RUNCONTROL
     if (sdds2dfeedforwardGlobal->rcParam.PV) {
-      runControlPingWhileSleep(outOfRange
-                                 ? MAX(sdds2dfeedforwardGlobal->testConditions.longestSleep, loopParam.interval)
-                                 : loopParam.interval);
+      runControlPingWhileSleep(interval);
     } else {
-      interval = outOfRange ? MAX(sdds2dfeedforwardGlobal->testConditions.longestSleep, loopParam.interval) : loopParam.interval;
       oag_ca_pend_event(interval, &(sdds2dfeedforwardGlobal->sigint));
     }
 #else
-    interval = outOfRange ? MAX(sdds2dfeedforwardGlobal->testConditions.longestSleep, loopParam.interval) : loopParam.interval;
     oag_ca_pend_event(interval, &(sdds2dfeedforwardGlobal->sigint));
 #endif
     if (loopParam.verbose) {
@@ -2359,7 +2363,8 @@ long checkActionThreshold(CONTROL_DATA *readback1Data, CONTROL_DATA *readback2Da
   return thresholdsExceeded;
 }
 
-/* Returns the number of test parameters are outside the allowed windows. */
+/* Returns the number of test parameters are outside the allowed windows.
+   Sets longestSleep to the longest SleepTime of the tests that failed. */
 long sdds2dfeedforward_checkOutOfRange(TESTS *test, BACKOFF *backoffParam, LOOP_PARAM *loopParam, double timeOfDay, double pendIOtime) {
   long i, nOutOfRange, exit_prog = 0;
 
@@ -2369,9 +2374,13 @@ long sdds2dfeedforward_checkOutOfRange(TESTS *test, BACKOFF *backoffParam, LOOP_
     fprintf(FPINFO, "Reading test devices at time %f\n", timeOfDay);
     fflush(FPINFO);
   }
+  test->longestSleep = 0;
   if (ReadScalarValues(test->controlName, NULL, NULL, test->value, test->n, test->cid, pendIOtime)) {
     fprintf(FPINFO, "Error reading test values---assuming test has failed.\n");
     fflush(FPINFO);
+    for (i = 0; test->sleep && i < test->n; i++)
+      if (test->sleep[i] > test->longestSleep)
+        test->longestSleep = test->sleep[i];
     return test->n;
   }
   for (i = nOutOfRange = 0; i < test->n; i++) {
@@ -2379,6 +2388,8 @@ long sdds2dfeedforward_checkOutOfRange(TESTS *test, BACKOFF *backoffParam, LOOP_
            test->value[i] < test->min[i] || test->value[i] > test->max[i]) != 0) {
       if (test->exitOnFailure[i])
         exit_prog = 1;
+      if (test->sleep && test->sleep[i] > test->longestSleep)
+        test->longestSleep = test->sleep[i];
       nOutOfRange++;
     }
   }

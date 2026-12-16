@@ -1804,6 +1804,14 @@ void rc_interrupt_handler(void) {
 }
 
 #ifdef USE_RUNCONTROL
+/**
+ * @brief Pings the run control record until the time is over.
+ *
+ * Does not end the program, because the caller still has to write the alarms that are in memory.
+ * The caller checks sigint too.
+ *
+ * @return RUNCONTROL_OK, or the reason to end the run.
+ */
 int runControlPingWhileSleep(double sleepTime) {
   double timeLeft;
 
@@ -1813,14 +1821,12 @@ int runControlPingWhileSleep(double sleepTime) {
     switch (rcParam.status) {
     case RUNCONTROL_ABORT:
       fprintf(stderr, "Run control application aborted.\n");
-      exit(1);
-      break;
+      return (RUNCONTROL_ABORT);
     case RUNCONTROL_TIMEOUT:
       fprintf(stderr, "Run control application timed out.\n");
       strcpy(rcParam.message, "Application timed-out");
       runControlLogMessage(rcParam.handle, rcParam.message, MAJOR_ALARM, &(rcParam.rcInfo));
-      exit(1);
-      break;
+      return (RUNCONTROL_TIMEOUT);
     case RUNCONTROL_OK:
       break;
     case RUNCONTROL_ERROR:
@@ -1832,7 +1838,7 @@ int runControlPingWhileSleep(double sleepTime) {
     }
     oag_ca_pend_event((MIN(timeLeft, rcParam.pingInterval)), &sigint);
     if (sigint)
-      exit(1);
+      return (RUNCONTROL_OK);
     timeLeft -= rcParam.pingInterval;
   } while (timeLeft > 0);
   return (RUNCONTROL_OK);

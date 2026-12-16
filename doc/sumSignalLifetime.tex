@@ -16,6 +16,14 @@
   BPMs qualify, the program skips the log row, diagnostic page and lifetime
   PV write. The previous PV value can remain visible. Check its timestamp
   before treating it as a current result.
+
+  If the signals of most BPMs fall together by more than about 5\% and much
+  faster than before, part of the beam was lost. The program prints a warning
+  and fits only data from after the loss, starting with the next injection or
+  one period later. If less than 10\% of the signal is left, it makes no
+  updates until the next injection. The trigger count can also change without
+  beam. Set \verb|-minimumSum| above the signals without beam, so that these
+  are never fitted.
 \item \textbf{examples:}
   To log estimates in minutes from a simulated IOC and save fit diagnostics,
   use a file listing the BPMs and the trigger and period aliases.
@@ -51,7 +59,8 @@ usage: sumSignalLifetime <inputFile> [<outputFile>]
     \verb|-holdoff| excludes 1 s after injection and \verb|-guard| excludes
     0.1 s before injection by default.
   \item \verb|-minimumSamples| requires at least 10 samples per fit by default.
-    \verb|-minimumSum| requires a mean above the specified value (default 0).
+    \verb|-minimumSum| requires a mean and a last sample above the specified
+    value (default 0).
     \verb|-minimumBPMs| requires at least three qualifying fits by default.
   \item \verb|-maximumFitInterval| limits the window to 300 s by default.
     \verb|-lateFraction| sets the extra fraction of one period to wait after
@@ -86,8 +95,9 @@ usage: sumSignalLifetime <inputFile> [<outputFile>]
     \verb|-verbose| prints fit details and explains skipped updates.
   \item \verb|-runControlPV| supplies a run control PV and optional ping
     timeout. \verb|-runControlDescription| supplies the description. The program
-    pings the run control record every 2 s, and ends if the record requests an
-    abort or has timed out. If the record cannot be reached, the program prints
+    pings the run control record every 2 s, also while it waits for PVs. It ends
+    without another update if the record requests an abort (exit status 0) or has
+    timed out (exit status 1). If the record cannot be reached, the program prints
     a message at each ping and goes on measuring.
   \end{itemize}
 \item \textbf{files:}

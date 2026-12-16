@@ -417,6 +417,7 @@ static char *runControlDescUsage = "-runControlDescription={string=<string>|para
 
 static int SignalEventArrived, NewPVs;
 volatile int sigint = 0;
+static int restoreIncomplete = 0; /* nonzero if the last restore left a PV without its value */
 
 void SignalEventHandler(int i);
 void InitializeData(CONTROL_NAME *control_name);
@@ -929,7 +930,7 @@ int main(int argc, char **argv) {
   fprintf(stderr, "returning from main routine\n");
 #endif
 
-  return 0;
+  return restoreIncomplete;
 }
 
 #if !defined(_WIN32)
@@ -2490,17 +2491,34 @@ static int PutTextWaveform(CHANNEL_INFO *channelInfo, long count) {
 
 long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
   long i, caErrors = 0, failedWrites = 0;
+  char **typeField, (*elementType)[MAX_STRING_SIZE];
   CHANNEL_INFO *channelInfo;
   CA_SCALAR_READ *reads;
   char (*VS)[250];
   struct dbr_ctrl_double *DV;
   char format[20];
   channelInfo = control_name->channelInfo;
+  restoreIncomplete = 0;
+
+  typeField = calloc(control_name->variables > 0 ? control_name->variables : 1, sizeof(*typeField));
+  elementType = calloc(control_name->variables > 0 ? control_name->variables : 1, sizeof(*elementType));
+  if (!typeField || !elementType)
+    SDDS_Bomb("memory allocation failure");
+  if (!dryRun) {
+    for (i = 0; i < control_name->variables; i++)
+      if (control_name->valid[i] && !channelInfo[i].skipPut && channelInfo[i].waveformData &&
+          channelInfo[i].dataType != SDDS_STRING && SetupChannel(control_name, i))
+        typeField[i] = WaveformTypeField(control_name->ControlName[i], channelInfo[i].channelID, channelInfo[i].dataType,
+                                         RestoredWaveformCount(control_name, i, 0), channelInfo[i].waveformData);
+    ReadWaveformTypes(control_name->variables, typeField, elementType, control_name->pendIOTime);
+  }
 
   for (i = 0; i < control_name->variables; i++) {
     if (control_name->valid[i]) {
       if (channelInfo[i].skipPut) { /* reported by AddCurrentValues() */
         control_name->CAError[i] = 'y';
+        if (channelInfo[i].readStatus == PV_NOT_CONNECTED)
+          restoreIncomplete = 1; /* text and waveforms stay as they are with -add */
         continue;
       }
       if (!SetupChannel(control_name, i)) {
@@ -2508,6 +2526,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
         if (control_name->logFp)
           fprintf(control_name->logFp, "Error, no connection for %s\n", control_name->ControlName[i]);
         control_name->CAError[i] = 'y';
+        restoreIncomplete = 1;
         continue;
       }
       if (channelInfo[i].waveformData || channelInfo[i].stringValue) {
@@ -2525,7 +2544,8 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
                                        control_name->channelInfo[i].channelID,
                                        control_name->channelInfo[i].dataType,
                                        count,
-                                       control_name->channelInfo[i].waveformData))
+                                       control_name->channelInfo[i].waveformData,
+                                       elementType[i]))
               caErrors = 1;
 	  }
 	  if (caErrors) {
@@ -2547,6 +2567,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 	    fprintf(control_name->logFp, "Error, snapshot has a scalar value for %s but the PV has %ld elements; not restored\n",
 		    control_name->ControlName[i], elements);
 	  control_name->CAError[i] = 'y';
+	  restoreIncomplete = 1;
 	  continue;
 	}
 	if (dryRun) {
@@ -2565,12 +2586,15 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
       }
     }
   }
+  free(typeField);
+  free(elementType);
 
   if (ca_pend_io(control_name->pendIOTime) != ECA_NORMAL) {
     for (i = 0; i < control_name->variables; i++) {
       if (control_name->valid[i] && control_name->CAError[i] == 'n') {
         if (ca_state(channelInfo[i].channelID) != cs_conn) {
           control_name->CAError[i] = 'y';
+          restoreIncomplete = 1;
           fprintf(stderr, "Error: Can not set value for %s\n", control_name->ControlName[i]);
           if (control_name->logFp)
             fprintf(control_name->logFp, "Error: Can not set value for %s\n", control_name->ControlName[i]);

@@ -290,8 +290,8 @@ def test_add_daemon_goes_on_after_a_missing_value(soft_ioc, ioc, both, tmp_path)
 def test_add_reports_a_pv_that_is_not_connected(ioc, tmp_path):
   ioc.put("double", 10)
   snapshot = _snapshot(tmp_path / "in.sdds", [(ioc.pv("absent"), "0.5"), (ioc.pv("double"), "0.5")])
-  result = ioc.run("sddscasr", snapshot, "-restore", "-add", "-pendIOtime=1")
-  assert result.stderr.count(f"no connection for {ioc.pv('absent')}") == 1, result.stderr
+  result = ioc.run("sddscasr", snapshot, "-restore", "-add", "-pendIOtime=1", check=False)
+  assert result.returncode == 1 and result.stderr.count(f"no connection for {ioc.pv('absent')}") == 1, result.stderr
   assert float(ioc.get("double")) == 10.5
 
 

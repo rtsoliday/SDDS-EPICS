@@ -64,9 +64,9 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
 \begin{itemize}
   \item {\tt -save} --- read PV values and write them to the output file.
     Scalar snapshots preserve 64-bit integer digits. With Channel Access,
-    large integers may require access to \verb|.RTYP| and \verb|.VAL|.
+    this requires access to \verb|.RTYP|. Without it, a large number is saved as a double.
   \item {\tt -restore[=verify]} --- write values from the input file to PVs; optional {\tt verify} reads back each value.
-    If PVs are not connected, do not answer, refuse their values or cannot hold them (such as a number that is too large for an integer PV, or a word for a number),
+    If PVs are not connected, do not answer, refuse their values or cannot hold them (such as a number that is too large for an integer PV, a word for a number, or a single value for an array),
     the program names them, restores the others and ends with exit status 1.
     With {\tt -daemon} it reports them, also in the log file, and goes on. A PV that connects later is set in the next restore.
     The program still stops without restoring anything if a connected PV does not have the number of elements or the field type (scalar or scalarArray) that the file expects.

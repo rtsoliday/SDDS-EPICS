@@ -2566,6 +2566,8 @@ long PrepPut(PVA_OVERALL *pva, long index, char *value) {
 /** @brief Retain exact decimal text for wide integers instead of passing it through a double.
  * A CA record with an INT64 value appears as a double. Ask for its record type only
  * when the supplied magnitude can lose digits in the provider's conversion.
+ * Return 1 to send digits, 0 to send parsed, and -1 if the PV cannot hold the value.
+ * If the type of the PV is unknown, only an integer that a double cannot hold is refused.
  */
 static int wideIntegerText(PVA_OVERALL *pva, long index, char **input, const std::vector<double> &parsed,
                            std::vector<std::string> &digits) {
@@ -2573,10 +2575,11 @@ static int wideIntegerText(PVA_OVERALL *pva, long index, char **input, const std
   const std::string &name = pva->pvaChannelNames[index];
   bool array = pva->pvaData[index].fieldType == epics::pvData::scalarArray;
   if (type == epics::pvData::pvFloat) {
+    /* A snapshot has FLOAT values with an exponent and only as many digits as
+       are necessary to find the same float again. */
     for (size_t n = 0; n < parsed.size(); n++) {
-      char text[MAX_STRING_SIZE];
       if (std::isfinite(parsed[n]) && std::fabs(parsed[n]) >= 16777216.0 &&
-          decimalInteger(text, input[n], 0) && (double)(float)parsed[n] != parsed[n])
+          isIntegerNotation(input[n]) && (double)(float)parsed[n] != parsed[n])
         return -1;
     }
     return 0;
@@ -2593,18 +2596,31 @@ static int wideIntegerText(PVA_OVERALL *pva, long index, char **input, const std
     }
     if (!ambiguous)
       return 0;
-    char record[MAX_STRING_SIZE];
+    char record[1][MAX_STRING_SIZE] = {""};
     struct ca_client_context *context = GetCAProviderContext(name);
-    if (!context)
-      return -1;
-    CAContextGuard guard(context);
-    if (!guard.attached || !caRecordText(name.c_str(), array ? ".FTVL" : ".RTYP", record, pva->pendIOTime))
-      return -1;
-    if (!strcmp(record, "int64in") || !strcmp(record, "int64out") || !strcmp(record, "INT64"))
+    if (context) {
+      CAContextGuard guard(context);
+      char *typeName = array ? caElementTypeName(name.c_str()) : caSiblingName(name.c_str(), ".RTYP");
+      if (guard.attached && typeName)
+        caReadTexts(1, &typeName, record, pva->pendIOTime);
+      free(typeName);
+    }
+    if (!record[0][0]) {
+      for (size_t n = 0; n < parsed.size(); n++) {
+        char text[MAX_STRING_SIZE], sent[400];
+        if (!isIntegerNotation(input[n]) || !std::isfinite(parsed[n]))
+          continue;
+        snprintf(sent, sizeof(sent), "%.0f", parsed[n]);
+        if (decimalInteger(text, input[n], 0) != 1 || strcmp(text, sent))
+          return -1;
+      }
+      return 0;
+    }
+    if (!strcmp(record[0], "int64in") || !strcmp(record[0], "int64out") || !strcmp(record[0], "INT64"))
       type = epics::pvData::pvLong;
-    else if (!strcmp(record, "UINT64"))
+    else if (!strcmp(record[0], "UINT64"))
       type = epics::pvData::pvULong;
-    else if (!strcmp(record, "USHORT") || !strcmp(record, "ULONG"))
+    else if (!strcmp(record[0], "USHORT") || !strcmp(record[0], "ULONG"))
       return -1;
     else
       return 0;
@@ -2652,7 +2668,7 @@ long PrepPut(PVA_OVERALL *pva, long index, char **value, long length) {
     int wide = wideIntegerText(pva, index, value, parsed, digits);
     PVA_DATA &put = pva->pvaData[index].putData[0];
     if (wide < 0) {
-      fprintf(stderr, "error: integer value cannot be represented exactly or type unavailable for %s\n", pva->pvaChannelNames[index].c_str());
+      fprintf(stderr, "error: integer value cannot be represented exactly by the type of %s\n", pva->pvaChannelNames[index].c_str());
       return 1;
     }
     if (wide) {

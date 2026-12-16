@@ -49,7 +49,9 @@ Advanced Photon Source.
 - [`sddswput`](doc/sddswput.tex) and [`sddscasr`](doc/sddscasr.tex) write
   unsigned and 64-bit integer waveforms correctly, and refuse values that the
   PV or Channel Access cannot represent. Ambiguous waveform types may
-  require access to the record’s `.FTVL` field.
+  require access to the record’s `.FTVL` field, or to the type field of an
+  aSub argument, such as `.FTA`. If the type cannot be read, only the range that
+  Channel Access reports is checked.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) keeps running when an IOC is
   lost, and makes no updates until the trigger PV is back. It ignores samples
   with a wrong IOC time, which could crash it or give a wrong lifetime.
@@ -244,6 +246,36 @@ Advanced Photon Source.
   longer wait forever for an answer that was lost with the connection. They end
   with exit status 1, with the same time limit for readings as above.
   `sddslogTurnByTurnDAQ` keeps the readings that it already has.
+- [`sumSignalLifetime`](doc/sumSignalLifetime.tex) starts a new fit if part of
+  the beam is lost, and makes no updates without beam until the next injection.
+  Previously it wrote wrong lifetimes in both cases. It pings the run control
+  record also while it waits for PVs, and ends with exit status 1 if the record
+  has timed out.
+- [`sddscasr`](doc/sddscasr.tex) `-restore` ends with exit status 1 if a PV is not
+  connected, or if the file has a single value for an array PV. It names these PVs
+  and restores the others, as before. `sddspvasaverestore` now also counts a
+  single value for an array as an error. Scripts that check the exit status may
+  need a change.
+- [`sddsfeedforward`](doc/sddsfeedforward.tex) and
+  [`sdds2dfeedforward`](doc/sdds2dfeedforward.tex) wait for the `SleepTime` of a
+  failed test. Previously they ignored this column, so loops with `SleepTime` will
+  now pause longer. After such a pause, `-advance` uses the real time since the
+  previous readings. The run control alarm is set when a test fails, and no longer
+  one step later.
+- [`sddslogger`](doc/sddslogger.tex) can use `-append` together with
+  `-dataStrobePV`. Previously it stopped at the first row or time limit.
+  `-append=toPage` works with every `-flushInterval`.
+- [`sddslogonchange`](doc/sddslogonchange.tex) and
+  [`sddsalarmlog`](doc/sddsalarmlog.tex) write the events that are still in memory
+  if the run control record requests an abort or has timed out.
+- [`sddsoptimize`](doc/sddsoptimize.tex) returns to the best values if
+  `-measScript` reports an error. Previously it could crash and leave the PVs at
+  the last trial values.
+- [`sddsexperiment`](doc/sddsexperiment.tex) `-dryrun` does not check
+  `readback_tolerance`, because it sends no setpoints. Previously the dry run
+  stopped with an error.
+- `sddscontrollaw` and `sddspvacontrollaw` accept `-actionLimit=file=<filename>`
+  together with `-searchPath`. Previously they stopped without a message.
 
 ## Repository layout
 

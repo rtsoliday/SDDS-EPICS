@@ -899,6 +899,7 @@ int main(int argc, char **argv) {
     rcResult = runControlPingWhileSleep(pendEventTime);
     if ((rcResult) && (rcResult != RUNCONTROL_ERROR)) {
       fprintf(stderr, "Problem pinging the run control record.\n");
+      finishLogFile();
       return (1);
     }
   } else {
@@ -978,6 +979,7 @@ int main(int argc, char **argv) {
         PingTime = getTimeInSecs();
         if (runControlPingWhileSleep(0)) {
           fprintf(stderr, "Problem pinging the run control record.\n");
+          finishLogFile();
           return (1);
         }
       }
@@ -987,6 +989,7 @@ int main(int argc, char **argv) {
     if ((rcParam.PV) && (pendEventTime > 2)) {
       if (runControlPingWhileSleep(pendEventTime)) {
         fprintf(stderr, "Problem pinging the run control record.\n");
+        finishLogFile();
         return (1);
       }
     } else {
@@ -2672,6 +2675,13 @@ void rc_interrupt_handler(void) {
 }
 
 #ifdef USE_RUNCONTROL
+/**
+ * @brief Pings the run control record until the time is over.
+ *
+ * Does not end the program, because the caller still has to write the events that are in memory.
+ *
+ * @return RUNCONTROL_OK, or the reason to end the run.
+ */
 int runControlPingWhileSleep(double sleepTime) {
   double timeLeft;
 
@@ -2681,14 +2691,12 @@ int runControlPingWhileSleep(double sleepTime) {
     switch (rcParam.status) {
     case RUNCONTROL_ABORT:
       fprintf(stderr, "Run control application aborted.\n");
-      exit(1);
-      break;
+      return (RUNCONTROL_ABORT);
     case RUNCONTROL_TIMEOUT:
       fprintf(stderr, "Run control application timed out.\n");
       strcpy(rcParam.message, "Application timed-out");
       runControlLogMessage(rcParam.handle, rcParam.message, MAJOR_ALARM, &(rcParam.rcInfo));
-      exit(1);
-      break;
+      return (RUNCONTROL_TIMEOUT);
     case RUNCONTROL_OK:
       break;
     case RUNCONTROL_ERROR:

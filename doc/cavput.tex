@@ -7,7 +7,11 @@
   calculations require values that double precision can distinguish.
   Channel Access can hide the storage type. When a large integer requires
   the record type or waveform element type, allow access to \verb|.RTYP|
-  or \verb|.FTVL|. Some 8-bit and unsigned scalar types remain ambiguous.
+  or \verb|.FTVL|. If the type is unknown, the value is sent as a double, but an
+  integer whose digits a double cannot hold is refused.
+  Some 8-bit and unsigned scalar types remain ambiguous.
+  A FLOAT PV takes the nearest value that it can hold, except for an integer
+  without a decimal point or exponent, which must be exact.
   A rejected value, missing reply or failed write gives exit status 1.
   Other PVs may already have changed if the IOC refuses a request.
   A refusal behind a Channel Access gateway may go unnoticed.

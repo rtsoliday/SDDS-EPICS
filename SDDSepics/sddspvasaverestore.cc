@@ -2238,6 +2238,7 @@ long SetPVValue(CONTROL_NAME *control_name, PVA_OVERALL *pva) {
             fprintf(control_name->logFp, "Error, snapshot has a scalar value for %s but the PV has %ld elements; not restored\n",
                     control_name->ControlName[i], (long)pva->pvaData[i].numGetElements);
           notSent[i] = true;
+          restoreErrors = 1;
           continue;
         }
         /* The text of a state number may also be the label of a different state. */
