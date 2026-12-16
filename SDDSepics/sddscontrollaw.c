@@ -691,6 +691,9 @@
 #  include "link.h"
 #else
 #  include <cadef.h>
+#  ifndef EPICS313
+#    include <epicsEvent.h>
+#  endif
 #endif
 #include <epicsVersion.h>
 #ifdef USE_RUNCONTROL
@@ -869,6 +872,15 @@ typedef struct
   double *offsetPVvalue;
 } LOOP_PARAM;
 
+typedef struct {
+  double *data;
+  long count, capacity;
+  short indexOkay;
+#if !defined(DBAccess) && !defined(EPICS313)
+  epicsEventId done;
+#endif
+} WAVEFORM_VALUES;
+
 typedef struct
 {
   char **waveformFile;
@@ -879,8 +891,7 @@ typedef struct
   int32_t **readbackIndex, *waveformLength;
   double **waveformData;
   double *readbackValue; /*the index is consistent with that of readbacks */
-  int32_t *writeLength;  /* elements of the write PV, or of the file if it has more */
-  double **writeData;
+  WAVEFORM_VALUES *output;
 } WAVE_FORMS;
 
 typedef struct
@@ -7008,8 +7019,7 @@ void initializeWaveforms(WAVE_FORMS *wave_forms) {
   wave_forms->readbackValue = NULL;
   wave_forms->channelInfo = NULL;
   wave_forms->writeChannelInfo = NULL;
-  wave_forms->writeLength = NULL;
-  wave_forms->writeData = NULL;
+  wave_forms->output = NULL;
 }
 
 void setupData(CORRECTION *correction,
@@ -7556,10 +7566,34 @@ void readOffsetPV(char **offsetPVs, long n, char **controlName, char *PVOffsetFi
 }
 
 #if !defined(DBAccess)
-static volatile long waveformCount; /* static, as a late answer may still set it */
+/** @brief Capture both the current count and its data from the same CA reply. */
+static void waveformValuesCallback(struct event_handler_args args) {
+  WAVEFORM_VALUES *reply = args.usr;
+  long count = args.status == ECA_NORMAL ? args.count : -1;
 
-static void waveformCountCallback(struct event_handler_args args) {
-  waveformCount = args.status == ECA_NORMAL ? args.count : -2;
+  if (reply->data && count > 0) {
+    if (count > reply->capacity || !args.dbr)
+      count = -1;
+    else
+      memcpy(reply->data, args.dbr, sizeof(*reply->data) * count);
+  }
+  reply->count = count;
+#ifndef EPICS313
+  epicsEventSignal(reply->done);
+#endif
+}
+
+/** @brief Wait within the common deadline for the batch of waveform reads. */
+static long waveformReply(WAVEFORM_VALUES *reply, double deadline) {
+#ifdef EPICS313
+  while (reply->count == -2 && getTimeInSecs() < deadline)
+    ca_pend_event(0.001);
+#else
+  double remaining = deadline - getTimeInSecs();
+  if (epicsEventWaitWithTimeout(reply->done, MAX(0, remaining)) != epicsEventWaitOK)
+    return -1;
+#endif
+  return reply->count;
 }
 #endif
 
@@ -7582,17 +7616,21 @@ static long presentWaveformLength(char *PV, CHANNEL_INFO *channelInfo, double pe
     count = -1;
   free(data);
 #else
-  long count;
-  double waited;
+  long count = -1;
+  WAVEFORM_VALUES reply = {0};
 
-  waveformCount = -1;
-  /* 0 asks for the present number of elements */
-  if (ca_array_get_callback(DBR_DOUBLE, 0, channelInfo->channelID, waveformCountCallback, NULL) != ECA_NORMAL)
-    return ca_element_count(channelInfo->channelID);
-  ca_flush_io();
-  for (waited = 0; waveformCount == -1 && waited < pendIOTime; waited += 0.01)
-    ca_pend_event(0.01);
-  count = waveformCount;
+  reply.count = -2;
+#ifndef EPICS313
+  reply.done = epicsEventMustCreate(epicsEventEmpty);
+#endif
+  if (ca_array_get_callback(DBR_DOUBLE, 0, channelInfo->channelID, waveformValuesCallback, &reply) == ECA_NORMAL &&
+      ca_flush_io() == ECA_NORMAL)
+    count = waveformReply(&reply, getTimeInSecs() + pendIOTime);
+  /* On error FreeEverything closes CA before this stack frame goes away. */
+#ifndef EPICS313
+  if (count >= 0)
+    epicsEventDestroy(reply.done);
+#endif
 #endif
   if (count < 0) {
     fprintf(stderr, "error: unable to get the number of elements of %s.\n", PV);
@@ -7847,25 +7885,19 @@ void setupWaveforms(WAVE_FORMS *wave_forms, CONTROL_NAME *CONTROL, long verbose,
       fprintf(stderr, "Set up connections for writinging waveform.\n");
     SetupRawCAConnection(wave_forms->writeWaveformPV, wave_forms->writeChannelInfo, wave_forms->waveforms, pendIOTime);
   }
-  if ((wave_forms->writeLength = calloc(wave_forms->waveforms, sizeof(*wave_forms->writeLength))) == NULL ||
-      (wave_forms->writeData = calloc(wave_forms->waveforms, sizeof(*wave_forms->writeData))) == NULL) {
+  if (!(wave_forms->output = calloc(wave_forms->waveforms, sizeof(*wave_forms->output)))) {
     fprintf(stderr, "memory allocation failure\n");
     FreeEverything();
     exit(1);
   }
   for (m = 0; m < wave_forms->waveforms; m++) {
-    long count;
+    WAVEFORM_VALUES *output = &wave_forms->output[m];
 
     rows = wave_forms->waveformLength[m];
-    count = checkWaveformLength(wave_forms->waveformPV[m], &wave_forms->channelInfo[m], rows, indexOkay[m], pendIOTime);
+    output->indexOkay = indexOkay[m];
+    checkWaveformLength(wave_forms->waveformPV[m], &wave_forms->channelInfo[m], rows, indexOkay[m], pendIOTime);
     if (wave_forms->writeWaveformPV != wave_forms->waveformPV)
-      count = checkWaveformLength(wave_forms->writeWaveformPV[m], &wave_forms->writeChannelInfo[m], rows, indexOkay[m], pendIOTime);
-    wave_forms->writeLength[m] = MAX(rows, count);
-    if ((wave_forms->writeData[m] = malloc(sizeof(double) * wave_forms->writeLength[m])) == NULL) {
-      fprintf(stderr, "memory allocation failure\n");
-      FreeEverything();
-      exit(1);
-    }
+      checkWaveformLength(wave_forms->writeWaveformPV[m], &wave_forms->writeChannelInfo[m], rows, indexOkay[m], pendIOTime);
   }
   free(indexOkay);
   for (k = unmatched = 0; k < n; k++) {
@@ -8442,7 +8474,13 @@ long CheckWaveformTest(WAVEFORM_TESTS *waveform_tests, BACKOFF *backoff, LOOP_PA
   for (i = 0; i < tests; i++) {
     waveform_tests->waveformSleep[i] = 0;
     waveform_tests->testFailed[i] = 0;
-    if ((despikeParam->threshold > 0) && despikeValues[i]) {
+    /* Do not let despiking hide a missing required measurement. */
+    for (j = 0; j < length[i]; j++)
+      if (!waveform_tests->ignore[i][j] && !isfinite(value[i][j])) {
+        waveform_tests->testFailed[i] = 1;
+        break;
+      }
+    if (!waveform_tests->testFailed[i] && (despikeParam->threshold > 0) && despikeValues[i]) {
       if ((despikeTestData = (double *)malloc(sizeof(double) * (despikeValues[i]))) == NULL) {
         fprintf(stderr, "memory allocation failure\n");
         FreeEverything();
@@ -8465,7 +8503,7 @@ long CheckWaveformTest(WAVEFORM_TESTS *waveform_tests, BACKOFF *backoff, LOOP_PA
         outRange[i][j] = 0;
         continue;
       }
-      if (value[i][j] < min[i][j] || value[i][j] > max[i][j]) {
+      if (!isfinite(value[i][j]) || value[i][j] < min[i][j] || value[i][j] > max[i][j]) {
         outRange[i][j] = 1;
         waveform_tests->testFailed[i] = 1;
         outOfRange = 1;
@@ -8532,19 +8570,17 @@ void cleanupWaveforms(WAVE_FORMS *wave_forms) {
       if (wave_forms->waveformData)
         if (wave_forms->waveformData[i])
           free(wave_forms->waveformData[i]);
-      if (wave_forms->writeData)
-        if (wave_forms->writeData[i])
-          free(wave_forms->writeData[i]);
+      if (wave_forms->output) {
+        free(wave_forms->output[i].data);
+#if !defined(DBAccess) && !defined(EPICS313)
+        if (wave_forms->output[i].done)
+          epicsEventDestroy(wave_forms->output[i].done);
+#endif
+      }
     }
     wave_forms->waveforms = 0;
-    if (wave_forms->writeData) {
-      free(wave_forms->writeData);
-      wave_forms->writeData = NULL;
-    }
-    if (wave_forms->writeLength) {
-      free(wave_forms->writeLength);
-      wave_forms->writeLength = NULL;
-    }
+    free(wave_forms->output);
+    wave_forms->output = NULL;
     if (wave_forms->waveformData) {
       free(wave_forms->waveformData);
       wave_forms->waveformData = NULL;
@@ -8728,7 +8764,10 @@ void cleanupTestWaveforms(WAVEFORM_TESTS *waveform_tests) {
 }
 
 long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, double pendIOTime) {
-  long i, n, length, j, k, keep;
+  long i, n, length, j, k;
+#if !defined(DBAccess)
+  double deadline;
+#endif
   char **PVs;
   CHANNEL_INFO *channelInfo;
 
@@ -8745,27 +8784,33 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
      to the setpoints at every write, and the last change must not be made again. */
   *(channelInfo[0].count) = n;
   for (i = 0; i < n; i++) {
-    length = controlWaveforms->writeLength[i];
-    if (!control->integral) {
-      for (j = 0; j < length; j++)
-        controlWaveforms->writeData[i][j] = 0;
-      continue;
-    }
-    keep = length > controlWaveforms->waveformLength[i];
-    for (j = 0; j < controlWaveforms->waveformLength[i] && !keep; j++)
-      keep = controlWaveforms->readbackIndex[i][j] < 0;
-    if (!keep)
-      continue;
-    channelInfo[i].flag = 0;
-#if !defined(DBAccess)
-    if (ca_state(channelInfo[i].channelID) != cs_conn) {
-      fprintf(stderr, "Error, no connection for %s\n", PVs[i]);
+    WAVEFORM_VALUES *output = &controlWaveforms->output[i];
+#if defined(DBAccess)
+    long capacity = channelInfo[i].channelID.no_elements;
+#else
+    long capacity = ca_element_count(channelInfo[i].channelID);
+#  ifndef EPICS313
+    if (!output->done)
+      output->done = epicsEventMustCreate(epicsEventEmpty);
+#  endif
+#endif
+    if (capacity < controlWaveforms->waveformLength[i]) {
+      fprintf(stderr, "error: insufficient capacity for %s.\n", PVs[i]);
       FreeEverything();
       exit(1);
     }
-    if (ca_array_get(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->writeData[i]) != ECA_NORMAL) {
+    if (capacity > output->capacity) {
+      output->data = trealloc(output->data, sizeof(*output->data) * capacity);
+      output->capacity = capacity;
+    }
+    channelInfo[i].flag = 0;
+#if !defined(DBAccess)
+    output->count = -2;
+    if (ca_state(channelInfo[i].channelID) != cs_conn ||
+        ca_array_get_callback(DBR_DOUBLE, 0, channelInfo[i].channelID, waveformValuesCallback, output) != ECA_NORMAL) {
 #else
-    if (dbGetField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->writeData[i], NULL, &length, NULL)) {
+    output->count = capacity;
+    if (dbGetField(&channelInfo[i].channelID, DBR_DOUBLE, output->data, NULL, &output->count, NULL)) {
 #endif
       fprintf(stderr, "error: unable to get value for %s.\n", PVs[i]);
       FreeEverything();
@@ -8773,16 +8818,28 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
     }
   }
 #if !defined(DBAccess)
-  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
-    fprintf(stderr, "pendIOerror: unable to get waveform PV values\n");
-    FreeEverything();
-    exit(1);
-  }
+  ca_flush_io();
+  deadline = getTimeInSecs() + pendIOTime;
 #endif
-  *(channelInfo[0].count) = 0;
-
   for (i = 0; i < n; i++) {
+    WAVEFORM_VALUES *output = &controlWaveforms->output[i];
+#if !defined(DBAccess)
+    long count = waveformReply(output, deadline);
+#else
+    long count = output->count;
+#endif
     length = controlWaveforms->waveformLength[i];
+    if (count < 0 || (count > length && !output->indexOkay)) {
+      fprintf(stderr, "error: missing reply or ambiguous waveform Index for %s.\n", PVs[i]);
+      FreeEverything();
+      exit(1);
+    }
+    output->count = MAX(count, length);
+    if (!control->integral)
+      count = 0;
+    /* Pad missing entries, never reuse values left by a longer previous read. */
+    for (j = count; j < output->count; j++)
+      output->data[j] = 0;
     for (j = 0; j < length; j++) {
       k = controlWaveforms->readbackIndex[i][j];
       if (k >= 0) {
@@ -8791,7 +8848,7 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
           FreeEverything();
           exit(1);
         }
-        controlWaveforms->writeData[i][j] = control->value[0][k];
+        output->data[j] = control->value[0][k];
       }
     }
   }
@@ -8800,7 +8857,7 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
 #endif
   *(channelInfo[0].count) = n;
   for (i = 0; i < n; i++) {
-    length = controlWaveforms->writeLength[i];
+    length = controlWaveforms->output[i].count;
     channelInfo[i].flag = 0;
 #if !defined(DBAccess)
     if (ca_state(channelInfo[i].channelID) != cs_conn) {
@@ -8808,9 +8865,9 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
       FreeEverything();
       exit(1);
     }
-    if (ca_array_put(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->writeData[i]) != ECA_NORMAL) {
+    if (ca_array_put(DBR_DOUBLE, length, channelInfo[i].channelID, controlWaveforms->output[i].data) != ECA_NORMAL) {
 #else
-    if (dbPutField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->writeData[i], length)) {
+    if (dbPutField(&channelInfo[i].channelID, DBR_DOUBLE, controlWaveforms->output[i].data, length)) {
 #endif
       fprintf(stderr, "error: unable to put waveform for %s.\n", PVs[i]);
       FreeEverything();

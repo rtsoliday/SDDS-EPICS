@@ -191,7 +191,7 @@ def test_finished_experiment_returns_the_pv_and_keeps_its_data(ioc, tmp_path, pr
 
 # --- sddsoptimize -------------------------------------------------------------------------------
 
-def _optimize(ioc, tmp_path, step, change=1e-7, evaluations=1, gain=1.0, check=True, wait=0.03, first_files=()):
+def _optimize(ioc, tmp_path, step, change=1e-7, evaluations=1, gain=1.0, check=True, wait=0.03, first_files=(), weight=-0.5):
   """Set the knob to 10, then try other values. change is the first change of the knob."""
   variables = _sdds(tmp_path / "variables.sdds", [("ControlName", "string"), ("LowerLimit", "double"),
                                                   ("UpperLimit", "double"), ("InitialChange", "double"),
@@ -207,7 +207,7 @@ def _optimize(ioc, tmp_path, step, change=1e-7, evaluations=1, gain=1.0, check=T
     parameters += [("StepSize", "double"), ("WaitTime", "double")]
     values += (step, wait)
   knob = _sdds(tmp_path / "knob.sdds", [("ControlName", "string"), ("Weight", "double")],
-               [(values, [(ioc.pv("move"), 1.0), (ioc.pv("other"), -0.5)])], parameters)
+               [(values, [(ioc.pv("move"), 1.0), (ioc.pv("other"), weight)])], parameters)
   return ioc.run("sddsoptimize", f"-varFile={variables}", f"-measFile={measurement}", f"-knobFiles={','.join(map(str, [*first_files, knob]))}",
                  f"-simplex=restarts=1,cycles=1,evaluations={evaluations},no1dscans", check=check, timeout=60)
 
@@ -248,6 +248,19 @@ def test_step_size_of_another_knob_file_is_not_used(ioc, tmp_path):
   _optimize(ioc, tmp_path, None, first_files=[other])
   assert ioc.value("move") == pytest.approx(10, abs=1e-6)
   assert ioc.value("largest") == pytest.approx(10, abs=1e-6), "The knob was moved in steps"
+
+
+@pytest.mark.parametrize("step", [None, 1.0])
+@pytest.mark.parametrize("invalid", [{"weight": float("nan")}, {"gain": float("inf")}, {"weight": 1e308}, {}],
+                         ids=["weight", "gain", "overflow", "reading"])
+def test_invalid_knob_prevents_any_move(ioc, tmp_path, step, invalid):
+  ioc.reset(0)
+  if not invalid:
+    ioc.put("other", "nan")
+  result = _optimize(ioc, tmp_path, step, check=False, **invalid)
+  assert result.returncode == 1, result.stderr
+  assert ioc.value("largest") == 0
+  assert ioc.value("move") == 0
 
 
 def test_negative_step_size_is_refused(ioc, tmp_path):

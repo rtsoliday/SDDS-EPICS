@@ -125,6 +125,7 @@ typedef struct
 typedef struct {
   double **resp_data;
   double *delta_setpoint; /*computed from response matrix and energy loss */
+  double *offsetReadback;
   char **bpmName, **IDname;
   chid *energyID;
   chid *offsetID; /* <bpmName>:x:Offset4C, one for each bpm */
@@ -423,6 +424,12 @@ int main(int argc, char **argv) {
     }
     if (!loopParam.dryRun) {
       for (i = 0; i < resp_matrix.resp_rows; i++) {
+        if (!ca_read_access(resp_matrix.offsetID[i])) {
+          fprintf(stderr, "Error: cannot read back %s, no offsets written for this step\n", ca_name(resp_matrix.offsetID[i]));
+          exit(1);
+        }
+      }
+      for (i = 0; i < resp_matrix.resp_rows; i++) {
 #ifdef USE_RUNCONTROL
         if (rcParam.PV) {
           if (getTimeInSecs() >= lastRCPingTime + 2) {
@@ -436,8 +443,8 @@ int main(int argc, char **argv) {
           exit(1);
         }
       }
-      if (ca_pend_io(loopParam.pendIOTime) != ECA_NORMAL) {
-        fprintf(stderr, "Error1: problem doing put for some channels\n");
+      if (!confirmWrites(&resp_matrix, loopParam.pendIOTime)) {
+        fprintf(stderr, "Error: could not confirm the offsets for step %ld\n", loopParam.step);
         exit(1);
       }
 #ifdef USE_RUNCONTROL
@@ -477,10 +484,6 @@ int main(int argc, char **argv) {
     /* oag_ca_pend_event returns at once after a SIGINT/SIGTERM, so stop here instead of looping without delay */
     if (sigint || caException)
       break;
-  }
-  if (!loopParam.dryRun && !sigint && !caException && !confirmWrites(&resp_matrix, loopParam.pendIOTime)) {
-    fprintf(stderr, "Error: no confirmation that the last offsets were written\n");
-    exit(1);
   }
   if (caException) {
     fprintf(stderr, "Error: stopped because some offsets may not have been written\n");
@@ -647,7 +650,8 @@ void readResponseDataAndIDsectorFile(char *respFile, char *IDsectorFile, RESPONS
 
   resp_matrix->resp_rows = respRows;
   resp_matrix->resp_data = malloc(sizeof(*resp_matrix->resp_data) * respRows);
-  resp_matrix->delta_setpoint = malloc(sizeof(double) * respRows);
+  resp_matrix->delta_setpoint = tmalloc(sizeof(double) * respRows);
+  resp_matrix->offsetReadback = tmalloc(sizeof(double) * respRows);
   if (SDDS_CheckColumn(&SDDSresp, "ElementName", NULL, SDDS_STRING, stderr) != SDDS_CHECK_OKAY ||
       !(resp_matrix->bpmName = (char **)SDDS_GetColumn(&SDDSresp, "ElementName"))) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -771,22 +775,30 @@ long computeOffsets(RESPONSE_MATRIX *resp_matrix, double beamEnergy) {
 }
 
 /**
- * @brief Waits until the IOCs have handled the writes, so that refused ones are known.
- *
- * Channel Access does not confirm a write.  It handles the requests for a PV in order, so
- * the reply to a read that follows the write comes after the exception for a refused write.
- *
- * @return 1 if every PV replied, 0 otherwise.
+ * @brief Detect refused or clipped offsets before the next correction.
  */
 long confirmWrites(RESPONSE_MATRIX *resp_matrix, double pendIOTime) {
-  long i, status;
-
+  long i;
   for (i = 0; i < resp_matrix->resp_rows; i++) {
-    status = ca_get(DBR_DOUBLE, resp_matrix->offsetID[i], &resp_matrix->delta_setpoint[i]);
-    if (status != ECA_NORMAL && status != ECA_NORDACCESS)
+    resp_matrix->offsetReadback[i] = NAN;
+    if (ca_get(DBR_DOUBLE, resp_matrix->offsetID[i], &resp_matrix->offsetReadback[i]) != ECA_NORMAL) {
+      fprintf(stderr, "Error reading back %s\n", ca_name(resp_matrix->offsetID[i]));
       return 0;
+    }
   }
-  return ca_pend_io(pendIOTime) == ECA_NORMAL;
+  if (ca_pend_io(pendIOTime) != ECA_NORMAL || caException)
+    return 0;
+  for (i = 0; i < resp_matrix->resp_rows; i++) {
+    double expected = resp_matrix->delta_setpoint[i];
+    if (ca_field_type(resp_matrix->offsetID[i]) == DBF_FLOAT)
+      expected = (float)expected;
+    if (!isfinite(expected) || resp_matrix->offsetReadback[i] != expected) {
+      fprintf(stderr, "Error: %s requested %.17g, read back %.17g\n", ca_name(resp_matrix->offsetID[i]),
+              resp_matrix->delta_setpoint[i], resp_matrix->offsetReadback[i]);
+      return 0;
+    }
+  }
+  return 1;
 }
 
 void free_response_memory(RESPONSE_MATRIX *resp_matrix) {
@@ -801,6 +813,7 @@ void free_response_memory(RESPONSE_MATRIX *resp_matrix) {
     free(resp_matrix->IDname[j]);
   free(resp_matrix->IDname);
   free(resp_matrix->delta_setpoint);
+  free(resp_matrix->offsetReadback);
   free(resp_matrix->energyLoss);
   free(resp_matrix->energyID);
   free(resp_matrix->offsetID);

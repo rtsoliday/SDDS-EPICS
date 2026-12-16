@@ -1,6 +1,16 @@
 \begin{sddsprog}{cavput}
 \item \textbf{description:}
-    cavput sends values to EPICS process variables using Channel Access or PVAccess. It supports vector puts, delta mode, ramping, and numerical or char array data modes, making it useful for scripting accelerator operations. If an integer PV cannot hold its value, for example because it is too large or NaN, the program reports an error and sends nothing. With Channel Access this does not cover every value, because Channel Access does not report all types: 8-bit PVs and unsigned 16-bit and 32-bit PVs can accept a value outside of their range, which then becomes another number. For example, 70000 becomes 4464 in an unsigned 16-bit PV. With \verb+-provider=pva+ these values are refused. If a PV refuses its value or does not answer after the value was sent, the program names the PV and ends with exit status 1, but the other PVs may have been set. A refusal behind a Channel Access gateway may not be noticed.
+  cavput writes process variables with Channel Access or PVAccess.
+  It supports arrays, delta mode, ramps, numbers and character data.
+  For direct integer writes, supply decimal digits or decimal scientific
+  notation. The program preserves all 64-bit integer digits. Ramp and delta
+  calculations require values that double precision can distinguish.
+  Channel Access can hide the storage type. When a large integer requires
+  the record type or waveform element type, allow access to \verb|.RTYP|
+  or \verb|.FTVL|. Some 8-bit and unsigned scalar types remain ambiguous.
+  A rejected value, missing reply or failed write gives exit status 1.
+  Other PVs may already have changed if the IOC refuses a request.
+  A refusal behind a Channel Access gateway may go unnoticed.
 \item \textbf{examples:}
     Set all storage ring quadrupoles to zero.
     \begin{verbatim}

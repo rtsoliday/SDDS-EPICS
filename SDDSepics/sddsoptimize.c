@@ -515,7 +515,7 @@ long checkOutOfRange(TESTS *test);
 void RunTest(TESTS *test);
 long SetKnobArray(char **knobFile, long konbFiles, CONTROL_NAME *control);
 double ReadKnobValue(KNOB knob);
-long SetKnobValue(KNOB *knob, double pValue);
+static long setKnobValue(KNOB *knob, double pValue);
 
 long ReadPVValues(CONTROL_NAME *control);
 long WritePVValues(CONTROL_NAME *control, double *pValue);
@@ -1928,6 +1928,7 @@ long getMeasurementData(READBACK_NAME *readback, char *inputFile, unsigned long 
 static long runVarScript(double *pValue) {
   char valueStr[100], message[1024], *setCommd;
   long i, ok = 1, totalLength = 0;
+  int status;
   FILE *output;
 #ifdef _WIN32
   char *tmpfile = NULL;
@@ -1954,14 +1955,14 @@ static long runVarScript(double *pValue) {
   strcat(setCommd, tmpfile);
 #else
   setCommd = SDDS_Realloc(setCommd, sizeof(char) * (totalLength + 25));
-  strcat(setCommd, " 2> /dev/stdout");
+  strcat(setCommd, " 2>&1");
 #endif
   if (param->verbose) {
     fprintf(stdout, "The setting command is \"%s\"\n", setCommd);
     fflush(stdout);
   }
 #ifdef _WIN32
-  system(setCommd);
+  status = system(setCommd);
   output = fopen(tmpfile, "r");
 #else
   /*Ensure child script ignores signals intended for sddsoptimize */
@@ -1978,15 +1979,24 @@ static long runVarScript(double *pValue) {
     fprintf(stderr, "Error: unable to run the varScript or to read its messages\n");
     ok = 0;
   } else {
-    if (fgets(message, sizeof(message), output) && wild_match(message, "*error*")) {
-      fprintf(stderr, "error message from varScript: %s\n", message);
-      ok = 0;
+    /* Drain the pipe before waiting, even if the command has already reported an error. */
+    while (fgets(message, sizeof(message), output)) {
+      if (wild_match(message, "*error*")) {
+        fprintf(stderr, "error message from varScript: %s\n", message);
+        ok = 0;
+      }
     }
+    if (ferror(output))
+      ok = 0;
 #ifdef _WIN32
     fclose(output);
 #else
-    pclose(output);
+    status = pclose(output);
 #endif
+    if (status != 0) {
+      fprintf(stderr, "Error: varScript did not exit successfully\n");
+      ok = 0;
+    }
   }
 #ifdef _WIN32
   remove(tmpfile);
@@ -2718,55 +2728,61 @@ long writeRestartValues(SDDS_TABLE *restartTable, CONTROL_NAME *control, double 
   return 1;
 }
 
-long SetKnobValue(KNOB *knob, double pValue) {
-  double gain, start, stepSize;
-  long i, n, steps, j;
+/** @brief Check the whole physical move before taking even the first ramp step. */
+static int prepareKnob(KNOB *knob, double target) {
+  long i;
+  double change = target - knob->value;
 
-  gain = knob->gain;
-  n = knob->variables;
-  if (param->verbose) {
-    fprintf(stdout, "changing knob %s value\n", knob->knobName);
-    fflush(stdout);
+  if (!isfinite(change) || (knob->stepSize && ceil(fabs(change) / knob->stepSize) >= (double)LONG_MAX)) {
+    fprintf(stderr, "error: invalid ramp for knob %s\n", knob->knobName);
+    return 0;
   }
-  if (ReadScalarValues(knob->ControlPV, NULL, NULL, knob->values, n, knob->ControlPVchid, param->pendIOTime) > 0)
-    SDDS_Bomb("problem reading present values of knob PV variables");
-  if (!knob->stepSize || fabs(pValue - knob->value)<=knob->stepSize) {
-    for (i = 0; i < n; i++) {
-      knob->values[i] += gain * (pValue - knob->value) * (knob->Weight[i]);
-      if (param->verbose) {
-	fprintf(stdout, "%s     %lf\n", knob->ControlPV[i], knob->values[i]);
-	fflush(stdout);
-      }
+  if (ReadScalarValues(knob->ControlPV, NULL, NULL, knob->values, knob->variables, knob->ControlPVchid, param->pendIOTime))
+    return 0;
+  for (i = 0; i < knob->variables; i++) {
+    double delta = knob->gain * change * knob->Weight[i];
+    if (!isfinite(knob->values[i]) || !isfinite(delta) || !isfinite(knob->values[i] + delta)) {
+      fprintf(stderr, "error: nonfinite reading or target for %s in knob %s\n", knob->ControlPV[i], knob->knobName);
+      return 0;
     }
-    if (WriteScalarValues(knob->ControlPV, knob->values, NULL, n, knob->ControlPVchid, param->pendIOTime)) {
+  }
+  return 1;
+}
+
+/** @brief Interpolate from a checked snapshot, avoiding cumulative rounding of ramp steps. */
+static long setKnobValue(KNOB *knob, double target) {
+  double start = knob->value, change = target - start;
+  long i, j, steps = 1;
+  double *initial;
+
+  if (knob->stepSize && fabs(change) > knob->stepSize)
+    steps = (long)ceil(fabs(change) / knob->stepSize);
+  initial = tmalloc(sizeof(*initial) * knob->variables);
+  memcpy(initial, knob->values, sizeof(*initial) * knob->variables);
+  if (param->verbose)
+    fprintf(stdout, "changing knob %s value\n", knob->knobName);
+  for (j = 1; j <= steps; j++) {
+    double fraction = (double)j / steps;
+    for (i = 0; i < knob->variables; i++) {
+      knob->values[i] = initial[i] + knob->gain * change * knob->Weight[i] * fraction;
+      if (!isfinite(knob->values[i])) {
+        fprintf(stderr, "error: nonfinite ramp value for %s\n", knob->ControlPV[i]);
+        free(initial);
+        return 1;
+      }
+      if (param->verbose)
+        fprintf(stdout, "step %ld, %s     %lf\n", j, knob->ControlPV[i], knob->values[i]);
+    }
+    if (WriteScalarValues(knob->ControlPV, knob->values, NULL, knob->variables, knob->ControlPVchid, param->pendIOTime)) {
       fprintf(stderr, "Problem in writing knob %s value.\n", knob->knobName);
+      free(initial);
       return 1;
     }
-  } else {
-    /*ramp the knobs with stepSize limit */
-    start = knob->value;
-    steps = ceil(fabs(pValue - start)/knob->stepSize);
-    stepSize = (pValue - start)/steps;
-    for (j=0; j<steps; j++) {
-      for (i=0; i<n; i++) {
-	knob->values[i] += gain * stepSize * (knob->Weight[i]);
-	if (param->verbose) {
-	  fprintf(stdout, "step %ld, %s     %lf\n", j+1, knob->ControlPV[i], knob->values[i]);
-	}
-      }
-      if (WriteScalarValues(knob->ControlPV, knob->values, NULL, n, knob->ControlPVchid, param->pendIOTime)) {
-	fprintf(stderr, "Problem in writing knob %s value.\n", knob->knobName);
-	return 1;
-      }
-      /* keep this up to date, because later moves are relative to it */
-      knob->value = start + (j+1)*stepSize;
-      /*wait pause time. ca_pend_event would wait forever if given 0 */
-      if (knob->rampPause > 0)
-        ca_pend_event(knob->rampPause);
-    }
+    knob->value = j == steps ? target : start + change * fraction;
+    if (steps > 1 && knob->rampPause > 0)
+      ca_pend_event(knob->rampPause);
   }
-  
-  knob->value = pValue;
+  free(initial);
   return 0;
 }
 
@@ -2799,12 +2815,16 @@ long WritePVValues(CONTROL_NAME *control, double *pValue) {
     return 0;
   if (refuseSetpoints(control, pValue))
     return 1;
+  for (i = 0; i < control->Knobs; i++)
+    if (!prepareKnob(&control->Knob[i], pValue[control->Knob[i].pvIndex]))
+      return 1;
   if (!savedValues.changed)
     saveOriginalValues();
 
   for (i = 0; i < control->Knobs; i++) {
     k = control->Knob[i].pvIndex;
-    if (SetKnobValue(&(control->Knob[i]), pValue[k]))
+    /* Earlier knobs can move a PV shared with this one. */
+    if ((i && !prepareKnob(&control->Knob[i], pValue[k])) || setKnobValue(&control->Knob[i], pValue[k]))
       SDDS_Bomb("Error occurs in setting knob values!");
   }
   for (i = 0; i < control->Variables; i++) {
@@ -2846,9 +2866,8 @@ static void saveOriginalValues(void) {
       knob = &control->Knob[i];
       if (!(savedValues.knobValue[i] = calloc(knob->variables, sizeof(**savedValues.knobValue))))
         SDDS_Bomb("memory allocation failure");
-      if (ReadScalarValues(knob->ControlPV, NULL, NULL, savedValues.knobValue[i], knob->variables,
-                           knob->ControlPVchid, param->pendIOTime))
-        SDDS_Bomb("problem reading present values of knob PV variables");
+      /* prepareKnob has already read and validated every member. */
+      memcpy(savedValues.knobValue[i], knob->values, sizeof(*knob->values) * knob->variables);
     }
     for (i = 0; i < control->Variables; i++)
       if (!control->KnobFlag[i])
@@ -2888,7 +2907,9 @@ static void saveBestValues(double result, double *pValue) {
 static void returnPV(char *name, chid channel, double value) {
   int status;
 
-  if (ca_state(channel) != cs_conn)
+  if (!isfinite(value))
+    fprintf(stderr, "Warning: skipping nonfinite recovery value for %s\n", name);
+  else if (ca_state(channel) != cs_conn)
     fprintf(stderr, "Warning: %s is not set to %.15g, because it is not connected\n", name, value);
   else if ((status = ca_put(DBR_DOUBLE, channel, &value)) != ECA_NORMAL)
     fprintf(stderr, "Warning: %s is not set to %.15g: %s\n", name, value, ca_message(status));
@@ -2913,19 +2934,25 @@ static void returnKnob(KNOB *knob, double *value) {
     }
     ca_pend_io(param->pendIOTime);
     for (i = 0; i < knob->variables; i++) {
-      if (isnan(present[i])) {
+      if (!isfinite(present[i])) {
         fprintf(stderr, "Warning: %s is not set to %.15g, because it could not be read\n", knob->ControlPV[i], value[i]);
       } else if ((limit = knob->stepSize * fabs(knob->gain * knob->Weight[i])) > 0) {
         /* leave room for rounding errors */
-        steps = MAX(steps, (long)ceil(fabs(value[i] - present[i]) / limit - 1e-9));
+        double needed = ceil(fabs(value[i] - present[i]) / limit - 1e-9);
+        if (!isfinite(limit) || !isfinite(needed) || needed >= (double)LONG_MAX) {
+          fprintf(stderr, "Warning: invalid recovery ramp for %s\n", knob->ControlPV[i]);
+          free(present);
+          return;
+        }
+        steps = MAX(steps, (long)needed);
       }
     }
   }
   for (j = 1; j <= steps; j++) {
     for (i = 0; i < knob->variables; i++)
-      if (!isnan(present[i]))
+      if (isfinite(present[i]))
         returnPV(knob->ControlPV[i], knob->ControlPVchid[i],
-                 j == steps ? value[i] : present[i] + (value[i] - present[i]) * j / steps);
+                 j == steps ? value[i] : present[i] + (value[i] - present[i]) * ((double)j / steps));
     ca_flush_io();
     if (j < steps && knob->rampPause > 0)
       ca_pend_event(knob->rampPause);
@@ -2997,6 +3024,7 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
     /* do not use the values of the previous file if this one has none */
     stepSize = 0;
     rampPause = 2.0;
+    Weight = Sector = 0;
     if (!SDDS_InitializeInput(&inSet, knobFile[i])) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
       exit(1);
@@ -3034,13 +3062,15 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
         SDDS_SetError("the Gain parameter is missing, set it to 1");
         gain = 1;
       }
+      if (!isfinite(gain))
+        SDDS_Bomb("The Gain parameter in the knob file must be finite");
       control->Knob[j].gain = gain;
       if (SDDS_CheckParameter(&inSet, "StepSize", NULL, SDDS_ANY_NUMERIC_TYPE, NULL)==SDDS_CHECK_OKAY) {
 	if (!SDDS_GetParameterAsDouble(&inSet, "StepSize", &stepSize)) {
 	  SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
 	}
-	if (!(stepSize>=0))
-	  SDDS_Bomb("The StepSize parameter in the knob file must not be negative");
+	if (!isfinite(stepSize) || stepSize < 0)
+	  SDDS_Bomb("The StepSize parameter in the knob file must be finite and nonnegative");
       }
       control->Knob[j].stepSize = stepSize;
       if (SDDS_CheckParameter(&inSet, "WaitTime", NULL, SDDS_ANY_NUMERIC_TYPE, NULL)==SDDS_CHECK_OKAY) {
@@ -3048,6 +3078,8 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
 	  SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
 	}
       }
+      if (!isfinite(rampPause) || rampPause < 0)
+        SDDS_Bomb("The WaitTime parameter in the knob file must be finite and nonnegative");
       control->Knob[j].rampPause = rampPause;
       switch (SDDS_CheckColumn(&inSet, "Weight", NULL, SDDS_ANY_NUMERIC_TYPE, NULL)) {
       case SDDS_CHECK_OKAY:
@@ -3091,6 +3123,9 @@ long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
           exit(1);
         }
       }
+      for (k = 0; k < variables; k++)
+        if (!isfinite(control->Knob[j].Weight[k]))
+          SDDS_Bomb("Each Weight in the knob file must be finite");
       control->Knob[j].ControlPVchid = malloc(sizeof(*(control->Knob[j].ControlPVchid)) * variables);
       for (i_knob = 0; i_knob < variables; i_knob++) {
         if (ca_search(control->Knob[j].ControlPV[i_knob], &(control->Knob[j].ControlPVchid[i_knob])) != ECA_NORMAL) {

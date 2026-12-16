@@ -133,7 +133,7 @@ def test_logonchange_finishes_collected_rows(ioc, tmp_path, stop, after_flush):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal delivery")
-@pytest.mark.parametrize("stale", ["frozen", "invalid"])
+@pytest.mark.parametrize("stale", ["frozen", "invalid", "infinite"])
 def test_lifetime_waits_for_fresh_data_and_recovers(ioc, tmp_path, stale):
   """A periodic check must not present a repeated fit as a new measurement."""
   source, output, diag = (tmp_path / name for name in ("input.sdds", "out.sdds", "diag.sdds"))
@@ -142,7 +142,7 @@ def test_lifetime_waits_for_fresh_data_and_recovers(ioc, tmp_path, stale):
   ioc.put("integer", 0)
   ioc.put("preset", 30)
   ioc.put("guarded", 0)
-  ioc.put("double.HHSV", "INVALID")
+  ioc.put("double.HHSV", "MAJOR" if stale == "infinite" else "INVALID")
   ioc.put("double", 80)
   args = [source, output, "-sumSuffix=double", "-minimumBPMs=1", "-minimumSamples=4",
           f'-triggerPV={ioc.pv("integer")}', f'-periodPV={ioc.pv("preset")}',
@@ -151,12 +151,17 @@ def test_lifetime_waits_for_fresh_data_and_recovers(ioc, tmp_path, stale):
   with _running(ioc, tmp_path, "sumSignalLifetime", *args) as (p, log):
     _wait_for(p, log, output.exists)
     for value in range(79, 70, -1):
+      if stale == "infinite" and value == 78:
+        ioc.put("double", "inf")
+        time.sleep(0.08)
       ioc.put("double", value)
       time.sleep(0.06)
     ioc.put("preset", 1)
     _wait_for(p, log, lambda: float(ioc.get("guarded")) > 0)
     if stale == "invalid":
       ioc.put("double", 99)
+    if stale == "infinite":
+      ioc.put("double", "inf")
     ioc.put("guarded", -42)
     _wait_for(p, log, lambda: log.read_text().count("Periodic update:") >= 2)
     assert float(ioc.get("guarded")) == -42

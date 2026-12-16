@@ -71,18 +71,35 @@ def test_output_fails_if_a_tested_pv_is_missing_at_the_start(soft_ioc: SoftIOC, 
   assert _output(soft_ioc) == failed
 
 
-def test_refused_write_of_the_result_is_reported(soft_ioc: SoftIOC, ioc, tmp_path):
+@VALUES
+@pytest.mark.parametrize("seconds", [0, 5])
+def test_refused_write_of_the_result_is_reported(ioc, tmp_path, seconds, values, passed, failed):
   ioc.ensure_running()
-  ioc.put("double", 5)
-  ioc.put("integer", 0)
+  ioc.put("double", 50)
+  ioc.put("integer", passed)
   ioc.put("integer.DISP", 1)
   source = _limits(tmp_path / "limits.sdds", ioc.pv("double"))
   try:
-    result = ioc.run(PROGRAM, source, f"-pvOutput={ioc.pv('integer')},passValue=3,failValue=7", "-time=5,seconds",
+    result = ioc.run(PROGRAM, source, f"-pvOutput={ioc.pv('integer')}{values}", f"-time={seconds},seconds",
                      "-interval=0.2,seconds", "-pendIOtime=1", check=False)
   finally:
     ioc.put("integer.DISP", 0)
   assert result.returncode == 1 and "unable to set" in result.stderr, result.stderr
+  assert int(ioc.get("integer")) == passed
+
+
+def test_clipped_result_is_reported(ioc, tmp_path):
+  ioc.ensure_running()
+  ioc.put("double", 50)
+  source = _limits(tmp_path / "limits.sdds", ioc.pv("double"))
+  ioc.put("guarded.DRVH", 5)
+  try:
+    result = ioc.run(PROGRAM, source, f"-pvOutput={ioc.pv('guarded')},passValue=3,failValue=7",
+                     "-time=0,seconds", "-pendIOtime=1", check=False)
+    assert result.returncode == 1 and "unable to set" in result.stderr
+    assert float(ioc.get("guarded")) == 5
+  finally:
+    ioc.put("guarded.DRVH", 0)
 
 
 @VALUES

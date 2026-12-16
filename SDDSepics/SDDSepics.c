@@ -349,6 +349,7 @@
 #include "SDDS.h"
 #include "sddsInput.h"
 #include "SDDSepics.h"
+#include "../epicsNumeric.h"
 
 /*** Replace the ca_client_context::vSignal exception procedure in 
      base/src/ca/ca_client_context.cpp with this one. The difference is 
@@ -924,9 +925,13 @@ void ConvertCaWaveform(void *data, long dataType, long length) {
  */
 long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void *data) {
   double *converted, lower = -DBL_MAX, upper = DBL_MAX;
+  long destination = ca_field_type(cid);
+  char native[MAX_STRING_SIZE] = "";
   long i, exact = 1, isInteger = 1, status;
 
   switch (dataType) {
+  case SDDS_SHORT:
+  case SDDS_LONG:
   case SDDS_USHORT:
   case SDDS_ULONG:
   case SDDS_LONG64:
@@ -940,7 +945,7 @@ long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void 
     return 0;
   }
 
-  switch (ca_field_type(cid)) {
+  switch (destination) {
   case DBF_CHAR: /* signed or unsigned */
     lower = SCHAR_MIN;
     upper = UCHAR_MAX;
@@ -966,6 +971,12 @@ long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void 
   }
   for (i = 0; i < length && exact; i++) {
     switch (dataType) {
+    case SDDS_SHORT:
+      converted[i] = ((int16_t *)data)[i];
+      break;
+    case SDDS_LONG:
+      converted[i] = ((int32_t *)data)[i];
+      break;
     case SDDS_USHORT:
       converted[i] = ((unsigned short *)data)[i];
       break;
@@ -992,9 +1003,27 @@ long PutWaveformByDataType(char *PV, chid cid, long dataType, long length, void 
       else
         fprintf(stderr, "%" PRIu64, ((uint64_t *)data)[i]);
       fprintf(stderr, ") needs more digits than Channel Access can send; not set\n");
+    } else if (isInteger && destination == DBF_FLOAT && (double)(float)converted[i] != converted[i]) {
+      fprintf(stderr, "error: element %ld of the waveform for %s (%.0f) cannot be stored exactly as float\n", i, PV, converted[i]);
+      exact = 0;
     } else if (isInteger && (converted[i] < lower || converted[i] > upper)) {
       fprintf(stderr, "error: element %ld of the waveform for %s (%.0f) is outside the range of the PV; not set\n", i, PV, converted[i]);
       exact = 0;
+    }
+    /* CA promotes USHORT to LONG and ULONG, INT64 and UINT64 to DOUBLE.
+       Query FTVL only when the element falls outside their common range. */
+    if (exact && isInteger &&
+        ((destination == DBF_LONG && (converted[i] < 0 || converted[i] > UINT16_MAX)) ||
+         (destination == DBF_DOUBLE && (converted[i] < 0 || converted[i] > UINT32_MAX)))) {
+      if ((!native[0] && !caRecordText(PV, ".FTVL", native, 1.0)) ||
+          (destination == DBF_LONG && strcmp(native, "LONG")) ||
+          (destination == DBF_DOUBLE && strcmp(native, "DOUBLE") &&
+           (strcmp(native, "INT64") || converted[i] < -9223372036854775808.0 || converted[i] >= 9223372036854775808.0) &&
+           (strcmp(native, "UINT64") || converted[i] < 0 || converted[i] >= 18446744073709551616.0))) {
+        fprintf(stderr, "error: cannot represent element %ld of %s (%.0f) as %s\n", i, PV, converted[i],
+                native[0] ? native : "an unknown waveform type");
+        exact = 0;
+      }
     }
   }
   status = exact && ca_array_put(DBR_DOUBLE, length, cid, converted) == ECA_NORMAL;

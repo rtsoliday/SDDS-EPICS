@@ -201,6 +201,18 @@ def test_energy_of_an_unused_device_is_not_checked(ioc, tmp_path):
   assert ioc.offsets() == _expected()
 
 
+def test_clipped_offset_stops_before_another_correction(ioc, tmp_path):
+  target = ioc.offset("S91A:P1")
+  ioc.set(target + ".DRVH", 10)
+  try:
+    args = _arguments(tmp_path, ioc, [(91, 1, 0)], rows={"S91A:P1": (15,)}, devices=("S91ID:USID",))
+    result = ioc.run(PROGRAM, *args, "-infiniteLoop", "-interval=0.2", check=False, timeout=5)
+    assert result.returncode == 1 and target in result.stderr and "read back 10" in result.stderr
+    assert ioc.offsets() == [10, UNTOUCHED]
+  finally:
+    ioc.set(target + ".DRVH", 0)
+
+
 def test_response_that_is_not_finite_ends_the_program(ioc, tmp_path):
   """The first BPM is fine, but must not be written without the second one."""
   rows = {"S91A:P1": RESPONSE["S91A:P1"], "S91A:P2": (1, 1, float("nan"), 1)}

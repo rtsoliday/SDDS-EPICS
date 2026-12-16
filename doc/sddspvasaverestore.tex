@@ -63,6 +63,8 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
 \item \textbf{switches:}
 \begin{itemize}
   \item {\tt -save} --- read PV values and write them to the output file.
+    Scalar snapshots preserve 64-bit integer digits. With Channel Access,
+    large integers may require access to \verb|.RTYP| and \verb|.VAL|.
   \item {\tt -restore[=verify]} --- write values from the input file to PVs; optional {\tt verify} reads back each value.
     If PVs are not connected, do not answer, refuse their values or cannot hold them (such as a number that is too large for an integer PV, or a word for a number),
     the program names them, restores the others and ends with exit status 1.

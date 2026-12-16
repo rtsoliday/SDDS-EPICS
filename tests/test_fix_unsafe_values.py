@@ -191,6 +191,10 @@ def test_waveform_monitor_reads_wide_integers(ioc, tmp_path, kind):
   ("waveLONG", "long64", 3000000000), # does not fit the record
   ("waveLONG", "ulong", 3000000000),
   ("waveSHORT", "ushort", 40000),
+  ("waveSHORT", "long", 40000),
+  ("waveUSHORT", "ulong", 70000),
+  ("waveINT64", "ulong64", 2**63),
+  ("waveFLOAT", "ulong", 2**24 + 1),
 ])
 def test_waveform_that_cannot_be_written_exactly_is_refused(ioc, tmp_path, target, kind, value):
   ioc.ensure_running()
@@ -201,7 +205,10 @@ def test_waveform_that_cannot_be_written_exactly_is_refused(ioc, tmp_path, targe
 
   assert result.returncode == 1
   assert str(value) in result.stderr and pv in result.stderr
-  assert _pva_waveform(ioc, tmp_path, target) == [7, 8]
+  if target == "waveFLOAT":
+    assert list(map(float, ioc.get(target).split(",")[1:])) == [7, 8]
+  else:
+    assert _pva_waveform(ioc, tmp_path, target) == [7, 8]
 
 
 # --- Lifetime program: trigger PV lost and found -------------------------------------------------
@@ -295,8 +302,9 @@ def test_control_law_does_not_use_nonfinite_readback(soft_ioc, matrix, tmp_path,
 
 @control_programs
 @pytest.mark.parametrize("order", [("bad",), ("bad", "good"), ("good", "bad")], ids="-".join)
-def test_control_law_applies_every_page_of_waveform_tests(soft_ioc, ioc, both, matrix, tmp_path, program, order):
-  ioc.run("sddswput", _waveform(tmp_path / "bad.sdds", ioc.pv("waveDOUBLE"), "double", [50.0, 50.0]))
+@pytest.mark.parametrize("bad", [50.0, float("nan"), float("inf"), -float("inf")])
+def test_control_law_applies_every_page_of_waveform_tests(soft_ioc, ioc, both, matrix, tmp_path, program, order, bad):
+  ioc.run("sddswput", _waveform(tmp_path / "bad.sdds", ioc.pv("waveDOUBLE"), "double", [bad, 0.0]))
   ioc.run("sddswput", _waveform(tmp_path / "good.sdds", ioc.pv("waveFLOAT"), "double", [0.0, 0.0]))
   soft_ioc.put("range1", "1")
   soft_ioc.put("double", "0")

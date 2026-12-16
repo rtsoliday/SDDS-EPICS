@@ -159,6 +159,62 @@ def test_restore_returns_a_saved_wide_integer(ioc, tmp_path, program):
   assert _number(ioc, "int64") == 1234567
 
 
+def _exact_integer(ioc):
+  """A double readback would mask a one-unit difference above 2**53."""
+  program = ioc.bin_dir / ("pvget.exe" if os.name == "nt" else "pvget")
+  lines = ioc.run(program, "-M", "raw", ioc.pv("int64")).stdout.splitlines()
+  return int(next(line.split()[2] for line in lines if line.strip().startswith("long value ")))
+
+
+@pytest.mark.parametrize("provider", ["ca", "pva"])
+@pytest.mark.parametrize("value", [2**53 + 1, 2**63 - 1, -(2**63)])
+def test_cavput_preserves_exact_integer(ioc, provider, value):
+  ioc.put("int64", 0)
+  ioc.put("int64", value, provider)
+  assert _exact_integer(ioc) == value
+  result = ioc.run("cavput", f"-list={ioc.pv('int64')}={2**63}", f"-provider={provider}", check=False)
+  assert result.returncode == 1 and _exact_integer(ioc) == value
+
+
+@pytest.mark.parametrize("provider", ["ca", "pva"])
+def test_cavput_integer_delta_precision(ioc, provider):
+  def delta():
+    return ioc.run("cavput", f"-list={ioc.pv('int64')}=1.5", f"-provider={provider}",
+                   "-deltaMode=factor=2", check=False)
+
+  ioc.put("int64", 4)
+  assert delta().returncode == 0 and _exact_integer(ioc) == 7
+  for initial in (2**53 - 2, 2**53 + 1):
+    ioc.put("int64", initial)
+    assert delta().returncode == 1 and _exact_integer(ioc) == initial
+
+
+@pytest.mark.parametrize(("program", "native"), [("sddscasr", False), ("sddspvasaverestore", False),
+                                                  ("sddspvasaverestore", True)])
+def test_wide_exponent_and_round_trip_precision(ioc, tmp_path, program, native):
+  wide, real = ioc.pv("int64"), ioc.pv("double")
+  rows = [(wide, "9.007199254740993e15"), (real, "1.2345678901234567")]
+  if native:
+    columns = SNAPSHOT + [("Provider", "string"), ("ExpectNumeric", "character"),
+                          ("ExpectFieldType", "string"), ("ExpectElements", "long")]
+    snapshot = _sdds(tmp_path / "input.sdds", columns,
+                     [((), [(pv, value, "-", "n", "pva", "y", "scalar", 1) for pv, value in rows])])
+  else:
+    snapshot = _snapshot(tmp_path / "input.sdds", rows)
+  ioc.run(program, snapshot, "-restore", "-pendIOtime=3")
+  assert _exact_integer(ioc) == 2**53 + 1
+  output = tmp_path / "save.sdds"
+  request = snapshot if native else _request(tmp_path / "req.sdds", wide, real)
+  ioc.run(program, request, output, "-save", "-pendIOtime=3")
+  saved = _saved(output)
+  assert saved[wide] == (str(2**53 + 1), "n")
+  assert float(saved[real][0]) == 1.2345678901234567
+  ioc.put("int64", 0)
+  ioc.put("double", 0)
+  ioc.run(program, output, "-restore", "-pendIOtime=3")
+  assert _exact_integer(ioc) == 2**53 + 1 and _number(ioc, "double") == 1.2345678901234567
+
+
 def test_restore_leaves_text_that_looks_like_a_number(ioc, tmp_path):
   ioc.run("sddscasr", _snapshot(tmp_path / "in.sdds", [(ioc.pv("text"), "1.50e+06")]), "-restore", "-pendIOtime=3")
   assert ioc.get("text") == "1.50e+06"

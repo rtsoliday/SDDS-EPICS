@@ -106,6 +106,32 @@ def _lifetime(ioc, tmp_path, *options):
           "-maximumFitInterval=60", "-pendIOTime=1", "-verbose", *options]
 
 
+@posix_only
+def test_lifetime_common_mode_requires_distinct_bpms(ioc, tmp_path):
+  """One fast channel cannot fill bins when two of the three BPMs go quiet."""
+  names = [ioc.pv(name) for name in ("double", "move", "before")]
+  source = _sdds(tmp_path / "sums.sdds", [("ControlName", "string")], [((), [(name,) for name in names])])
+  output, diag = tmp_path / "out.sdds", tmp_path / "diag.sdds"
+  ioc.put("period", 30)
+  ioc.put("lifetime", 0)
+  args = [source, output, "-sumSuffix=e", "-minimumBPMs=3", "-minimumSamples=4",
+          f"-triggerPV={ioc.pv('trigger')}", f"-periodPV={ioc.pv('period')}", f"-lifetimePV={ioc.pv('lifetime')}",
+          f"-diagnosticFile={diag}", "-sampleInterval=0.02", "-stepBinWidth=0.4", "-stepThreshold=0",
+          "-lateFraction=0", "-units=s", "-verbose"]
+  with _running(ioc, tmp_path, "sumSignalLifetime", *args) as (process, log):
+    _eventually(output.exists, log)
+    for step in range(24):
+      channels = names[:1] if 6 <= step < 18 else names
+      ioc.run("cavput", "-list=" + ",".join(f"{name}={80 - step}" for name in channels))
+      time.sleep(0.1)
+    ioc.put("period", 1)
+    _eventually(lambda: ioc.value("lifetime") > 0, log)
+    process.send_signal(signal.SIGINT)
+    assert process.wait(timeout=5) == 0, log.read_text()
+  times = [t for t, in _table(diag, "TimeOffset")]
+  assert len(times) >= 2 and max(b - a for a, b in zip(times, times[1:])) >= 1.0, times
+
+
 def _inject(ioc):
   ioc.put("trigger", ioc.value("trigger") + 1)
 

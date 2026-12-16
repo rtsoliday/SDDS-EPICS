@@ -14,6 +14,8 @@ Advanced Photon Source.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) fits beam lifetime from
   BPM sum signals between injections. Each contributing BPM needs a valid
   reading and at least one fresh sample in the fit since the previous check.
+  It rejects nonfinite readings and fits. Each BPM contributes at most one
+  value per bin to step detection, which needs at least half the valid BPMs.
   When too few BPMs qualify, the program skips the log row and PV write.
   Check the timestamp of the last value. With `-localTimeStamps`, every
   valid poll counts as a new sample.
@@ -21,6 +23,7 @@ Advanced Photon Source.
   program that writes the orbit from insertion device energy loss to the
   `<bpm>:x:Offset4C` PVs. It stops without writing if an energy reading is
   missing, NaN or infinite, and stops if the run control record is lost.
+  Each offset must be readable. An IOC that clips an offset stops the loop.
 - [`sddsexperiment`](doc/sddsexperiment.tex) now leaves variable PVs alone
   on dry-run interruption and suppresses configured commands in dry runs.
   Knob settings are saved under the requested `column_name`. The separate
@@ -37,15 +40,16 @@ Advanced Photon Source.
   `sddsfeedforward` and `sdds2dfeedforward` therefore hold their actuators when
   a test PV does not answer.
 - `sddscontrollaw` and `sddspvacontrollaw` use every page of a waveform test
-  file and end if the run control record is lost. `sddspvacontrollaw` also ends
-  on NaN or infinite values, as `sddscontrollaw` already did.
+  file and end if the run control record is lost. A nonfinite required
+  waveform element fails its test before despiking.
 - `sddsfeedforward` and `sdds2dfeedforward` apply `ActuatorChangeLimit` to each
   actuator. Previously only one actuator of a group was checked.
 - [`sddspermissive`](doc/sddspermissive.tex) raises its alarm for NaN values
   and for PVs that are not connected.
 - [`sddswput`](doc/sddswput.tex) and [`sddscasr`](doc/sddscasr.tex) write
   unsigned and 64-bit integer waveforms correctly, and refuse values that the
-  PV or Channel Access cannot represent.
+  PV or Channel Access cannot represent. Ambiguous waveform types may
+  require access to the record’s `.FTVL` field.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) keeps running when an IOC is
   lost, and makes no updates until the trigger PV is back. It ignores samples
   with a wrong IOC time, which could crash it or give a wrong lifetime.
@@ -56,6 +60,8 @@ Advanced Photon Source.
   are marked with the parameter `NumericalEnums`, so that a restore sets the
   state with that number and not a state whose label is that number. For older
   files, give `-numerical` to the restore too. `cavput -numerical` does the same.
+- Scalar snapshots preserve integer digits beyond the precision of a double.
+  Reading a large CA value may require the record's `.RTYP` and `.VAL` fields.
 - `sddscasr` restores numbers with an exponent to 64-bit and other integer PVs,
   writes nothing with `-add` if a current value cannot be read, and keeps the
   values of waveforms of different types in one file. Its save daemon marks PVs
@@ -78,7 +84,9 @@ Advanced Photon Source.
 - [`sddspvalogger`](doc/sddspvalogger.tex) writes all its rows when it ends or
   changes files, also those not yet flushed. Trigger captures are complete if
   midnight falls within them.
-- [`sddspvtest`](doc/sddspvtest.tex) writes the fail value to its output PV
+- [`sddspvtest`](doc/sddspvtest.tex) waits for the IOC to complete output
+  writes, including the final one. A refusal, timeout or mismatch on a
+  readable output returns status 1. The program writes the fail value
   if a tested PV cannot be read. Previously the PV kept its last value. A NaN
   reading now fails the test.
 - [`sddsglitchlogger`](doc/sddsglitchlogger.tex) and
@@ -107,15 +115,17 @@ Advanced Photon Source.
 - `sddscontrollaw` and `sddspvacontrollaw` with integral control keep the
   values of actuator waveform elements that have no matching actuator, instead
   of setting them to 0. With `-proportional` these elements are still
-  zeroed. Neither mode cuts the waveform to the rows in the file any longer.
+  zeroed. Both modes refresh the write waveform on every correction to
+  account for changes in length.
   They stop if a waveform has more elements than the file has rows and `Index`
   is not 0, 1, 2 and so on. `sddspvacontrollaw` now works with a single
   `WaveformPV`. It needs one row for each element of the waveforms that it
   reads.
 - [`sddsoptimize`](doc/sddsoptimize.tex) stays within the limits with `-1dscan`
   and `-rcds`, and does not vary variables that have `Disable`=1 or equal
-  limits. They are still set to their `InitialValue` at the start. It never
-  writes NaN.
+  limits. They are still set to their `InitialValue` at the start. The
+  optimizer checks knob readings and computed targets before moving. A
+  failed `-varScript` stops the run even if the script prints nothing.
 - `sddsfeedforward` and `sdds2dfeedforward` use the full interval between
   corrections for `-advance`. With `-averageOf` the ramp rate was too high, or
   NaN was written. With `-offsetOnly`, `ActuatorChangeLimit` no longer limits

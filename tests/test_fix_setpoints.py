@@ -17,7 +17,7 @@ from conftest import _executable, _invoke, _sdds_executable
 from test_fix_unsafe_values import _sdds, _waveform
 from test_hardware_moves import ioc, server
 from test_rampload import _isolated_ca_environment
-from test_release_workflows import _running
+from test_release_workflows import _running, _wait_for
 
 control_programs = pytest.mark.parametrize("program", ["sddscontrollaw", "sddspvacontrollaw"])
 feedforward_programs = pytest.mark.parametrize("program", ["sddsfeedforward", "sdds2dfeedforward"])
@@ -179,6 +179,29 @@ def test_written_waveform_with_another_length(ioc, tmp_path, program, provider, 
     # d3 keeps its value. An element that the PV did not have is 0.
     expected = expected[:2] + [start[2] if len(start) > 2 else 0] + expected[3:]
   assert _array(ioc, "waveFLOAT") == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("program,prefix", [("sddscontrollaw", ""), ("sddspvacontrollaw", ""),
+                                            ("sddspvacontrollaw", "pva://")])
+@pytest.mark.parametrize("grow", [True, False], ids=["grow", "shrink"])
+def test_write_waveform_changes_length_between_corrections(ioc, tmp_path, program, prefix, grow):
+  ioc.put("double", 1)
+  read, write = ioc.pv("waveDOUBLE"), ioc.pv("waveFLOAT")
+  ioc.run("sddswput", _waveform(tmp_path / "read.sdds", read, "double", [11., 12., 13.]))
+  tail = [44., 55.]
+  initial = [1., 2., 3.] + ([] if grow else tail)
+  ioc.run("sddswput", _waveform(tmp_path / "start.sdds", write, "float", initial))
+  names = ["d1", "d2", "d3"]
+  waves = _sdds(tmp_path / "waves.sdds", [("DeviceName", "string"), ("Index", "long")],
+                [((prefix + read, prefix + write), list(zip(names, range(3))))],
+                [("ReadWaveformPV", "string"), ("WriteWaveformPV", "string")])
+  with _running(ioc, tmp_path, program, _matrix(ioc, tmp_path, names), tmp_path / "output.sdds",
+                "-steps=2", "-interval=1.4", "-gain=1", f"-waveforms={waves},actuator") as (process, log):
+    _wait_for(process, log, lambda: _array(ioc, "waveFLOAT") == [10., 11., 12.] + initial[3:])
+    changed = [1., 2., 3.] + (tail if grow else [])
+    ioc.run("sddswput", _waveform(tmp_path / "change.sdds", write, "float", changed))
+    assert process.wait(timeout=10) == 0, log.read_text()
+  assert _array(ioc, "waveFLOAT") == [10., 11., 12.] + changed[3:]
 
 
 @control_programs
@@ -425,12 +448,14 @@ def test_cavput_refuses_waveform_elements_out_of_range(ioc, provider):
   assert result.returncode != 0
   assert "40000" in result.stderr and ioc.pv("waveSHORT") in result.stderr
   assert _array(ioc, "waveSHORT") == [3, 4, 32767, -32768]
-  if provider == "pva":
-    # Channel Access reports an unsigned 16-bit PV as a signed 32-bit one.
-    assert put("waveUSHORT", 1, 65535).returncode == 0
-    assert put("waveUSHORT", 2, 70000).returncode != 0
-    assert put("waveUSHORT", 2, -1).returncode != 0
-    assert _array(ioc, "waveUSHORT") == [1, 65535]
+  # Channel Access promotes an unsigned 16-bit waveform to a signed 32-bit one.
+  assert put("waveUSHORT", 1, 65535).returncode == 0
+  assert put("waveUSHORT", 2, 70000).returncode != 0
+  assert put("waveUSHORT", 2, -1).returncode != 0
+  assert _array(ioc, "waveUSHORT") == [1, 65535]
+  assert put("waveFLOAT", 1, 2).returncode == 0
+  assert put("waveFLOAT", 2**24 + 1, 7).returncode != 0
+  assert _array(ioc, "waveFLOAT") == [1, 2]
 
 
 def test_cavput_char_array_leaves_scalars_alone(ioc):

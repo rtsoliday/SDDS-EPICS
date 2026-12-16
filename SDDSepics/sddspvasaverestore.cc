@@ -33,6 +33,7 @@
 #endif
 
 #include "pvaSDDS.h"
+#include "../epicsNumeric.h"
 #include "pv/thread.h"
 
 #include "mdb.h"
@@ -2085,10 +2086,10 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
           if (channelInfo[i].isEnumPV)
             snprintf(control_name->ValueString[i], 250, "%.0f", control_name->doubleValue[i]);
           else
-            snprintf(control_name->ValueString[i], 250, "%.15le", control_name->doubleValue[i]);
+            formatSnapshotReal(control_name->ValueString[i], 250, control_name->doubleValue[i], 0);
           break;
         case SDDS_FLOAT:
-          snprintf(control_name->ValueString[i], 250, "%.6le", control_name->doubleValue[i]);
+          formatSnapshotReal(control_name->ValueString[i], 250, control_name->doubleValue[i], 1);
           break;
         case SDDS_LONG64:
         case SDDS_ULONG64:
@@ -2112,6 +2113,12 @@ long ReadDataAndSave(CONTROL_NAME *control_name, PVA_OVERALL *pva, PVA_OVERALL *
           fprintf(stderr, "Error: invalid datatype of PV %s for reading values\n", control_name->ControlName[i]);
           exit(1);
           break;
+        }
+        if ((channelInfo[i].dataType == SDDS_DOUBLE || channelInfo[i].dataType == SDDS_LONG64 ||
+             channelInfo[i].dataType == SDDS_ULONG64) && fabs(control_name->doubleValue[i]) >= 9007199254740992.0 &&
+            !GetSnapshotNumber(pva, i, control_name->ValueString[i], size)) {
+          control_name->CAError[i] = 'y';
+          strcpy(control_name->ValueString[i], "_NoValueAvailable_");
         }
       }
     }

@@ -78,8 +78,10 @@ usage: sddsApplyDispersionOffset <responseFile>
   \item An energy reading does not arrive within \verb|-pendIOtime|, or a
     reading or a computed offset is NaN or infinite. Nothing is written for
     that step, because every ID contributes to the offsets of all BPMs.
-  \item An IOC refuses a write or disconnects. Other offsets of that step may
-    have been written.
+  \item An offset PV lacks read access before a step. No offsets are written for that step.
+  \item An IOC refuses a write, disconnects or returns a different offset.
+    The program reads the offsets back after each step. Other offsets of the
+    same step may already have changed.
   \item The run control record aborts the program, times out or can no longer
     be reached.
   \end{itemize}

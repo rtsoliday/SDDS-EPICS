@@ -51,5 +51,7 @@ endif
 
 include ../Makefile.build
 
+$(OBJ_DIR)/pvaSDDS.$(OBJEXT): ../epicsNumeric.h
+
 
 .NOTPARALLEL:

@@ -52,6 +52,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <cadef.h>
+#ifndef EPICS313
+#  include <epicsEvent.h>
+#endif
 #include "SDDSepics.h"
 #include <alarm.h>
 #include <signal.h>
@@ -114,6 +117,7 @@ long getInputInfo(char ***ControlName, double **MaximumValue, double **MinimumVa
                   char **Monitor, double **ChangeLimit, long *pvNumber, char *inputFile);
 void EventHandler(struct event_handler_args event);
 void sddspvtest_exception_handler(struct exception_handler_args args);
+static int writeOutput(chid outputID, long requested, double pendIOtime);
 void setOutputToFail(chid outputID, long failValue, double pendIOtime);
 
 #if defined(vxWorks)
@@ -146,6 +150,11 @@ typedef struct
   int argc;
   volatile int sigint;
   volatile int caException; /* set by sddspvtest_exception_handler */
+  dbr_double_t outputReadback;
+  int outputStatus;
+#ifndef EPICS313
+  epicsEventId outputDone;
+#endif
   char **argv;
   long *usrValue;
 } SDDSPVTEST_GLOBAL;
@@ -174,7 +183,8 @@ int main(int argc, char **argv)
   unsigned long exitConditionFlags = 0; 
   short setOutput = 0, outputValuesGiven = 0;
   chid outputID;
-  long outputPassValue = 1, outputFailValue = 0, outputValue = 0;
+  int32_t outputPassValue = 1, outputFailValue = 0;
+  long outputValue = 0;
   double pendIOtime = 10.0;
   int allMonitoring = 1;
   uint64_t cycleCount, nValid = 0;
@@ -822,7 +832,7 @@ Link date: "__DATE__
   noChangeCount = 0;
   if (verbose && setOutput) {
     if (outputValuesGiven)
-      fprintf(stderr, "Will write results to PV %s.   Pass value: %ld    Fail value: %ld\n", sddspvtestGlobal->pvOutput, outputPassValue, outputFailValue);
+      fprintf(stderr, "Will write results to PV %s.   Pass value: %ld    Fail value: %ld\n", sddspvtestGlobal->pvOutput, (long)outputPassValue, (long)outputFailValue);
     else
       fprintf(stderr, "Will write results to PV %s.   Pass value: 0      Fail value: number of failed conditions\n", sddspvtestGlobal->pvOutput);
   }
@@ -995,29 +1005,15 @@ Link date: "__DATE__
 #endif
       }
       outputValue = outputValuesGiven ? (result ? outputFailValue : outputPassValue) : result;
-      if (ca_put(DBR_LONG, outputID, &outputValue) != ECA_NORMAL) {
+      if (!writeOutput(outputID, outputValue, pendIOtime)) {
+        fprintf(stderr, "error (sddspvtest): unable to set %s to %ld\n", ca_name(outputID), outputValue);
 #ifdef USE_LOGDAEMON
 #  ifdef USE_RUNCONTROL
-        if (sddspvtestGlobal->useLogDaemon && sddspvtestGlobal->rcParam.PV) {
-          sprintf(errorMsg, "error (sddspvtest): problem writing to %s", sddspvtestGlobal->pvOutput);
-          logArguments(sddspvtestGlobal->logHandle, sddspvtestGlobal->rcParam.PV, errorMsg, NULL);
-        }
+        if (sddspvtestGlobal->useLogDaemon && sddspvtestGlobal->rcParam.PV)
+          logArguments(sddspvtestGlobal->logHandle, sddspvtestGlobal->rcParam.PV, "error (sddspvtest): output write failed", NULL);
 #  endif
 #endif
-        fprintf(stderr, "error (sddspvtest): problem doing put for %s\n", sddspvtestGlobal->pvOutput);
-        return (1);
-      }
-      if (ca_pend_io(pendIOtime) != ECA_NORMAL) {
-#ifdef USE_LOGDAEMON
-#  ifdef USE_RUNCONTROL
-        if (sddspvtestGlobal->useLogDaemon && sddspvtestGlobal->rcParam.PV) {
-          sprintf(errorMsg, "error (sddspvtest): problem doing put for %s", sddspvtestGlobal->pvOutput);
-          logArguments(sddspvtestGlobal->logHandle, sddspvtestGlobal->rcParam.PV, errorMsg, NULL);
-        }
-#  endif
-#endif
-        fprintf(stderr, "error (sddspvtest): problem doing put for %s\n", sddspvtestGlobal->pvOutput);
-          return (1);
+        return 1;
       }
     }
     previousResult = result;
@@ -1320,6 +1316,10 @@ void sddsPVtestDeleteHook(void)
         }
 #endif
         ca_task_exit();
+#ifndef EPICS313
+        if (sg->outputDone)
+          epicsEventDestroy(sg->outputDone);
+#endif
       }
 
       if (sg->ControlName) {
@@ -1388,19 +1388,51 @@ void sddspvtest_exception_handler(struct exception_handler_args args) {
   sddspvtestGlobal->caException = 1;
 }
 
-/**
- * @brief Sets the output PV to the fail value because the test PVs could not be read.
- *
- * Without this the output PV would keep the result of the last test, possibly a pass.
- * The value is read back, because the reply shows that the IOC has handled the write.
- */
-void setOutputToFail(chid outputID, long failValue, double pendIOtime) {
-  dbr_long_t value = failValue, readback;
+/** @brief Complete the single outstanding output request, including a refusal. */
+static void outputWritten(struct event_handler_args args) {
+  SDDSPVTEST_GLOBAL *sg = args.usr;
+  sg->outputStatus = args.status;
+#ifndef EPICS313
+  epicsEventSignal(sg->outputDone);
+#endif
+}
 
+/** @brief Wait for the IOC before the final iteration can report success.
+ * Storage stays valid until context teardown even if the request times out.
+ */
+static int writeOutput(chid outputID, long requested, double pendIOtime) {
+  SDDSPVTEST_GLOBAL *sg = sddspvtestGlobal;
+  dbr_long_t value = requested;
+  double deadline = getTimeInSecs() + pendIOtime, remaining;
+
+#ifndef EPICS313
+  if (!sg->outputDone && !(sg->outputDone = epicsEventCreate(epicsEventEmpty)))
+    return 0;
+#endif
+  sg->outputStatus = 0;
+  if (value != requested || ca_put_callback(DBR_LONG, outputID, &value, outputWritten, sg) != ECA_NORMAL ||
+      ca_flush_io() != ECA_NORMAL)
+    return 0;
+#ifdef EPICS313
+  while (!sg->outputStatus && getTimeInSecs() < deadline)
+    ca_pend_event(0.001);
+#else
+  if (epicsEventWaitWithTimeout(sg->outputDone, pendIOtime) != epicsEventWaitOK)
+    return 0;
+#endif
+  if (sg->outputStatus != ECA_NORMAL || sg->caException)
+    return 0;
+  if (!ca_read_access(outputID))
+    return 1;
+  remaining = deadline - getTimeInSecs();
+  return remaining > 0 && ca_get(DBR_DOUBLE, outputID, &sg->outputReadback) == ECA_NORMAL &&
+    ca_pend_io(remaining) == ECA_NORMAL && !sg->caException && sg->outputReadback == value;
+}
+
+/** @brief Publish failure when a required input is unavailable. */
+void setOutputToFail(chid outputID, long failValue, double pendIOtime) {
   sddspvtestGlobal->caException = 0;
-  if (ca_put(DBR_LONG, outputID, &value) != ECA_NORMAL ||
-      ca_get(DBR_LONG, outputID, &readback) != ECA_NORMAL ||
-      ca_pend_io(pendIOtime) != ECA_NORMAL || sddspvtestGlobal->caException)
+  if (!writeOutput(outputID, failValue, pendIOtime))
     fprintf(stderr, "error (sddspvtest): unable to set %s to the fail value %ld\n", ca_name(outputID), failValue);
   else
     fprintf(stderr, "%s set to the fail value %ld\n", ca_name(outputID), failValue);

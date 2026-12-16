@@ -9,6 +9,7 @@ sees every value that was written (see test_hardware_moves.py).
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
@@ -224,6 +225,16 @@ def test_optimizer_returns_values_with_the_script(ioc, tmp_path):
   assert max(values) > 10
   assert 5 < values[-1] <= 10
   assert ioc.value("move") == pytest.approx(values[-1])
+
+
+@pytest.mark.skipif(not Path("/usr/bin/false").is_file(), reason="requires the system false command")
+def test_scan_rejects_silent_setter_failure(ioc, tmp_path):
+  ioc.reset(5)
+  result = ioc.run("sddsoptimize", f"-varFile={_variables(tmp_path, 'KNOB', 5.0, 1.5)}", "-varScript=/usr/bin/false",
+                   f"-measFile={_measurement(tmp_path, ioc.pv('move'), 7.2)}", "-1dscan=evaluations=15,cycles=1,divisions=2",
+                   check=False)
+  assert result.returncode == 1 and "varScript" in result.stderr
+  assert ioc.value("move") == 5
 
 
 def test_scan_with_a_script_ends_at_the_best_value(ioc, tmp_path):

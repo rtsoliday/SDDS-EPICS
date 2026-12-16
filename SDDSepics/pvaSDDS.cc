@@ -53,6 +53,7 @@
 #include <set>
 #include <sstream>
 #include <cadef.h>
+#include "../epicsNumeric.h"
 #include <epicsEvent.h>
 #include <epicsGuard.h>
 #include <epicsMutex.h>
@@ -2563,35 +2564,73 @@ long PrepPut(PVA_OVERALL *pva, long index, int64_t *value, long length) {
 }
 
 long PrepPut(PVA_OVERALL *pva, long index, char *value) {
-  if (!ValidatePutArguments(pva, index, value, 1))
-    return (1);
-  long oldCount = pva->pvaData[index].numPutElements;
-  if (pva->pvaData[index].numeric && (pva->pvaData[index].pvEnumeratedStructure == false)) {
-    double parsed;
-    if (!ParseDoubleValue(value, &parsed)) {
-      fprintf(stderr, "error: value (%s) for %s is not numerical\n", value, pva->pvaChannelNames[index].c_str());
-      return (1);
+  return PrepPut(pva, index, &value, 1);
+}
+
+/** @brief Retain exact decimal text for wide integers instead of passing it through a double.
+ * A CA record with an INT64 value appears as a double. Ask for its record type only
+ * when the supplied magnitude can lose digits in the provider's conversion.
+ */
+static int wideIntegerText(PVA_OVERALL *pva, long index, char **input, const std::vector<double> &parsed,
+                           std::vector<std::string> &digits) {
+  epics::pvData::ScalarType type = pva->pvaData[index].scalarType;
+  const std::string &name = pva->pvaChannelNames[index];
+  bool array = pva->pvaData[index].fieldType == epics::pvData::scalarArray;
+  if (type == epics::pvData::pvFloat) {
+    for (size_t n = 0; n < parsed.size(); n++) {
+      char text[MAX_STRING_SIZE];
+      if (std::isfinite(parsed[n]) && std::fabs(parsed[n]) >= 16777216.0 &&
+          decimalInteger(text, input[n], 0) && (double)(float)parsed[n] != parsed[n])
+        return -1;
     }
-    if (!ResizeNumericValues(&pva->pvaData[index].putData[0].values, 1)) {
-      fprintf(stderr, "error: unable to allocate put storage for %s\n",
-              pva->pvaChannelNames[index].c_str());
-      return (1);
-    }
-    ResetStringValues(&pva->pvaData[index].putData[0].stringValues, oldCount, 0);
-    pva->pvaData[index].putData[0].values[0] = parsed;
-  } else {
-    std::vector<std::string> strings(1, value);
-    if (!ReplaceStringValues(&pva->pvaData[index].putData[0].stringValues,
-                             oldCount, strings)) {
-      fprintf(stderr, "error: unable to allocate put storage for %s\n",
-              pva->pvaChannelNames[index].c_str());
-      return (1);
-    }
-    ResizeNumericValues(&pva->pvaData[index].putData[0].values, 0);
+    return 0;
   }
-  pva->pvaData[index].numPutElements = 1;
-  pva->pvaData[index].putPrepared = true;
-  return (0);
+  if (pva->pvaProvider[index] == "ca" &&
+      (type == epics::pvData::pvDouble || (array && type == epics::pvData::pvInt))) {
+    bool ambiguous = false;
+    for (size_t n = 0; n < parsed.size(); n++) {
+      double v = parsed[n];
+      if ((type == epics::pvData::pvInt && (v < 0 || v > UINT16_MAX)) ||
+          (type == epics::pvData::pvDouble && std::isfinite(v) &&
+           (std::fabs(v) >= 9007199254740992.0 || (array && (v < 0 || v > UINT32_MAX)))))
+        ambiguous = true;
+    }
+    if (!ambiguous)
+      return 0;
+    char record[MAX_STRING_SIZE];
+    struct ca_client_context *context = GetCAProviderContext(name);
+    if (!context)
+      return -1;
+    CAContextGuard guard(context);
+    if (!guard.attached || !caRecordText(name.c_str(), array ? ".FTVL" : ".RTYP", record, pva->pendIOTime))
+      return -1;
+    if (!strcmp(record, "int64in") || !strcmp(record, "int64out") || !strcmp(record, "INT64"))
+      type = epics::pvData::pvLong;
+    else if (!strcmp(record, "UINT64"))
+      type = epics::pvData::pvULong;
+    else if (!strcmp(record, "USHORT") || !strcmp(record, "ULONG"))
+      return -1;
+    else
+      return 0;
+  }
+  if (type != epics::pvData::pvLong && type != epics::pvData::pvULong)
+    return 0;
+  for (size_t n = 0; n < parsed.size(); n++) {
+    char text[MAX_STRING_SIZE];
+    if (decimalInteger(text, input[n], 1) != 1)
+      return -1;
+    errno = 0;
+    if (type == epics::pvData::pvLong)
+      strtoll(text, NULL, 10);
+    else if (text[0] == '-')
+      return -1;
+    else
+      strtoull(text, NULL, 10);
+    if (errno == ERANGE)
+      return -1;
+    digits.push_back(text);
+  }
+  return 1;
 }
 
 long PrepPut(PVA_OVERALL *pva, long index, char **value, long length) {
@@ -2613,13 +2652,23 @@ long PrepPut(PVA_OVERALL *pva, long index, char **value, long length) {
         return (1);
       }
     }
-    if (!ResizeNumericValues(&pva->pvaData[index].putData[0].values, length)) {
-      fprintf(stderr, "error: unable to allocate put storage for %s\n",
-              pva->pvaChannelNames[index].c_str());
-      return (1);
+    std::vector<std::string> digits;
+    int wide = wideIntegerText(pva, index, value, parsed, digits);
+    PVA_DATA &put = pva->pvaData[index].putData[0];
+    if (wide < 0) {
+      fprintf(stderr, "error: integer value cannot be represented exactly or type unavailable for %s\n", pva->pvaChannelNames[index].c_str());
+      return 1;
     }
-    ResetStringValues(&pva->pvaData[index].putData[0].stringValues, oldCount, 0);
-    std::copy(parsed.begin(), parsed.end(), pva->pvaData[index].putData[0].values);
+    if (wide) {
+      if (!ReplaceStringValues(&put.stringValues, oldCount, digits))
+        return 1;
+      ResizeNumericValues(&put.values, 0);
+    } else {
+      if (!ResizeNumericValues(&put.values, length))
+        return 1;
+      ResetStringValues(&put.stringValues, oldCount, 0);
+      std::copy(parsed.begin(), parsed.end(), put.values);
+    }
   } else {
     std::vector<std::string> strings;
     strings.reserve(length);
@@ -2807,6 +2856,7 @@ static long FillPut(PVA_OVERALL *pva, long i) {
 static long PutValues(PVA_OVERALL *pva, bool putOthers) {
   long i, num = 0, failures = 0;
   std::vector<long> caPuts, newPuts, failedPuts;
+  std::map<long, std::vector<char> > caIntegers;
   struct ca_client_context *caContext = NULL;
   epics::pvData::Status status;
 
@@ -2875,7 +2925,36 @@ static long PutValues(PVA_OVERALL *pva, bool putOthers) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
-    if (pva->pvaData[i].putPrepared && FillPut(pva, i)) {
+    PVA_DATA_ALL_READINGS &data = pva->pvaData[i];
+    if (!data.putPrepared)
+      continue;
+    /* The CA provider converts integer text to double. Stage exact DBR_STRING
+       requests now, and issue them only after all other puts have been checked. */
+    if (pva->pvaProvider[i] == "ca" && data.numeric && data.scalarType == epics::pvData::pvDouble &&
+        data.putData[0].stringValues && !data.putData[0].values) {
+      const std::string &name = pva->pvaChannelNames[i];
+      struct ca_client_context *context = GetCAProviderContext(name);
+      if (context && !pva->usePutCallbacks) {
+        CAContextGuard guard(context);
+        chid channel;
+        if (guard.attached && !caPutChannels.count(name) && ca_search(name.c_str(), &channel) == ECA_NORMAL) {
+          caPutChannels[name] = channel;
+          ca_pend_io(pva->pendIOTime);
+        }
+        if (guard.attached && caPutChannels.count(name) && ca_state(caPutChannels[name]) == cs_conn) {
+          std::vector<char> &packed = caIntegers[i];
+          packed.resize(data.numPutElements * MAX_STRING_SIZE);
+          for (long j = 0; j < data.numPutElements; j++)
+            snprintf(&packed[j * MAX_STRING_SIZE], MAX_STRING_SIZE, "%s", data.putData[0].stringValues[j]);
+          continue;
+        }
+      }
+      fprintf(stderr, "error: cannot send exact integers to %s\n", name.c_str());
+      if (!putOthers)
+        return 1;
+      LeaveOutPut(pva, i);
+      failures++;
+    } else if (FillPut(pva, i)) {
       if (!putOthers)
         return (1);
       LeaveOutPut(pva, i);
@@ -2900,7 +2979,14 @@ static long PutValues(PVA_OVERALL *pva, bool putOthers) {
     }
     if (pva->pvaData[i].putPrepared) {
       try {
-        if (pva->pvaPutAnswers[i])
+        if (caIntegers.count(i)) {
+          if (!caContext)
+            throw std::runtime_error("CA context unavailable");
+          CAContextGuard guard(caContext);
+          if (!guard.attached || ca_array_put(DBR_STRING, pva->pvaData[i].numPutElements,
+                                              caPutChannels.at(pva->pvaChannelNames[i]), caIntegers[i].data()) != ECA_NORMAL)
+            throw std::runtime_error("CA integer put failed");
+        } else if (pva->pvaPutAnswers[i])
           pva->pvaPutAnswers[i]->issue(*pva->pvaClientPutPtr[i], &epics::pvaClient::PvaClientPut::issuePut);
         else
           pva->pvaClientPutPtr[i]->issuePut();
@@ -2921,7 +3007,7 @@ static long PutValues(PVA_OVERALL *pva, bool putOthers) {
       if (pva->pvaData[i].skip == true) {
         continue;
       }
-      if (pva->pvaData[i].putPrepared) {
+      if (pva->pvaData[i].putPrepared && !caIntegers.count(i)) {
         bool putFailed = false;
         try {
           if (pva->pvaPutAnswers[i]) {
@@ -3554,6 +3640,29 @@ uint32_t GetPresentElementCount(PVA_OVERALL *pva, long index) {
   if (!requestedField || requestedField->getField()->getType() != epics::pvData::scalarArray)
     return 0;
   return std::tr1::static_pointer_cast<epics::pvData::PVScalarArray>(requestedField)->getLength();
+}
+
+/** @brief Preserve wide integer digits in a scalar snapshot. */
+bool GetSnapshotNumber(PVA_OVERALL *pva, long index, char *text, size_t size) {
+  if (!HasGetData(pva, index))
+    return false;
+  if (pva->pvaProvider[index] == "ca") {
+    const std::string &name = pva->pvaChannelNames[index];
+    struct ca_client_context *context = GetCAProviderContext(name);
+    if (!context)
+      return false;
+    CAContextGuard guard(context);
+    return guard.attached && caSnapshotNumber(name.c_str(), text, pva->pendIOTime);
+  }
+  epics::pvData::PVFieldPtr field = GetRequestedField(pva, index);
+  if (!field || field->getField()->getType() != epics::pvData::scalar)
+    return false;
+  epics::pvData::PVScalarPtr scalar = std::tr1::static_pointer_cast<epics::pvData::PVScalar>(field);
+  if (scalar->getScalar()->getScalarType() == epics::pvData::pvLong)
+    snprintf(text, size, "%" PRId64, (int64_t)scalar->getAs<epics::pvData::int64>());
+  else if (scalar->getScalar()->getScalarType() == epics::pvData::pvULong)
+    snprintf(text, size, "%" PRIu64, (uint64_t)scalar->getAs<epics::pvData::uint64>());
+  return true;
 }
 
 std::string GetNativeDataType(PVA_OVERALL *pva, long index) {

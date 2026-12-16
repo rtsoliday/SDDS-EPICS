@@ -7258,7 +7258,13 @@ long CheckWaveformTest(WAVEFORM_TESTS *waveform_tests, BACKOFF *backoff, LOOP_PA
   for (i = 0; i < tests; i++) {
     waveform_tests->waveformSleep[i] = 0;
     waveform_tests->testFailed[i] = 0;
-    if ((despikeParam->threshold > 0) && despikeValues[i]) {
+    /* Do not let despiking hide a missing required measurement. */
+    for (j = 0; j < length[i]; j++)
+      if (!waveform_tests->ignore[i][j] && !isfinite(value[i][j])) {
+        waveform_tests->testFailed[i] = 1;
+        break;
+      }
+    if (!waveform_tests->testFailed[i] && (despikeParam->threshold > 0) && despikeValues[i]) {
       if ((despikeTestData = (double *)malloc(sizeof(double) * (despikeValues[i]))) == NULL) {
         fprintf(stderr, "memory allocation failure\n");
         FreeEverything();
@@ -7281,7 +7287,7 @@ long CheckWaveformTest(WAVEFORM_TESTS *waveform_tests, BACKOFF *backoff, LOOP_PA
         outRange[i][j] = 0;
         continue;
       }
-      if (value[i][j] < min[i][j] || value[i][j] > max[i][j]) {
+      if (!isfinite(value[i][j]) || value[i][j] < min[i][j] || value[i][j] > max[i][j]) {
         outRange[i][j] = 1;
         waveform_tests->testFailed[i] = 1;
         outOfRange = 1;
@@ -7538,7 +7544,6 @@ void cleanupTestWaveforms(WAVEFORM_TESTS *waveform_tests) {
 
 long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, double pendIOTime) {
   long i, n, length, count, j, k;
-  bool read = false;
   char **PVs;
   CHANNEL_INFO *channelInfo;
   PVA_OVERALL *pva;
@@ -7557,22 +7562,13 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
      set to 0. With proportional control all these elements are 0: the PV may hold changes
      that are added to the setpoints at every write, and the last change must not be made
      again. */
-  std::vector<bool> keep(n, false);
   std::vector<std::vector<double>> values(n);
-  for (i = 0; i < n && control->integral; i++) {
-    length = controlWaveforms->waveformLength[i];
-    keep[i] = (long)GetPresentElementCount(pva, i) > length;
-    for (j = 0; j < length && !keep[i]; j++)
-      keep[i] = controlWaveforms->readbackIndex[i][j] < 0;
-    read = read || keep[i];
-  }
-  if (read) {
-    freePVAGetReadings(pva);
-    if (GetPVAValues(pva) == 1) {
-      fprintf(stderr, "Error reading PVs\n");
-      FreeEverything();
-      exit(1);
-    }
+  /* A separate write PV may have changed length since the previous correction. */
+  freePVAGetReadings(pva);
+  if (GetPVAValues(pva) == 1) {
+    fprintf(stderr, "Error reading PVs\n");
+    FreeEverything();
+    exit(1);
   }
   for (i = 0; i < n; i++) {
     if (pva->isConnected[i] == false) {
@@ -7584,10 +7580,14 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
   for (i = 0; i < n; i++) {
     length = controlWaveforms->waveformLength[i];
     values[i].assign(length, 0);
-    if ((keep[i] || !control->integral) && pva->pvaData[i].numeric) {
+    if (pva->pvaData[i].numeric) {
       count = GetPresentElementCount(pva, i);
-      if (count > pva->pvaData[i].numGetElements)
-        count = pva->pvaData[i].numGetElements;
+      if (count > pva->pvaData[i].numGetElements || !pva->pvaData[i].numGetReadings ||
+          (count && (!pva->pvaData[i].getData || !pva->pvaData[i].getData[0].values))) {
+        fprintf(stderr, "Error reading current waveform for %s\n", PVs[i]);
+        FreeEverything();
+        exit(1);
+      }
       if (count > length && !controlWaveforms->indexOkay[i]) {
         fprintf(stderr, "Error: %s has %ld elements, but the waveform file has %ld rows for it and Index is not 0 to %ld. Give one row for each element.\n",
                 PVs[i], count, length, length - 1);
@@ -7596,7 +7596,7 @@ long WriteWaveformData(WAVE_FORMS *controlWaveforms, CONTROL_NAME *control, doub
       }
       if (count > length)
         values[i].resize(count, 0);
-      for (j = 0; j < count && keep[i]; j++)
+      for (j = 0; j < count && control->integral; j++)
         values[i][j] = pva->pvaData[i].getData[0].values[j];
     }
     for (j = 0; j < length; j++) {

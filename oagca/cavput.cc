@@ -510,6 +510,32 @@ int main(int argc, char **argv) {
         return (EXIT_FAILURE);
       }
 
+      if (deltaMode || doRamp) {
+        for (j = 0; j < PVs; j++) {
+          if (!pva.isConnected[j] || !pva.pvaData[j].numeric)
+            continue;
+          PVA_DATA &put = pva.pvaData[j].putData[0];
+          /* Apply delta factors before truncating fractional integer inputs.
+             CA can report an INT64 starting value as a rounded double even
+             when the delta itself is small. */
+          bool exactText = !put.values && put.stringValues;
+          double target = exactText ? strtod(PVvalue[j].value, NULL) : put.values[0];
+          double current = pva.pvaData[j].getData[0].values[0];
+          double finalValue = deltaMode ? current + target * deltaFactor : target;
+          if (fabs(current) >= 9007199254740992.0 || fabs(target) >= 9007199254740992.0 ||
+              !std::isfinite(finalValue) || fabs(finalValue) >= 9007199254740992.0) {
+            char digits[64] = "";
+            bool caDouble = pva.pvaProvider[j] == "ca" && pva.pvaData[j].scalarType == epics::pvData::pvDouble;
+            if (exactText || (caDouble && (!GetSnapshotNumber(&pva, j, digits, sizeof(digits)) || digits[0]))) {
+              fprintf(stderr, "error: %s requires more precision than ramp or delta mode supports\n", PVvalue[j].name);
+              return EXIT_FAILURE;
+            }
+          }
+          if (exactText && PrepPut(&pva, j, target))
+            return EXIT_FAILURE;
+        }
+      }
+
       //Modify the put value because if it was a delta value
       if (deltaMode) {
         for (j = 0; j < PVs; j++) {

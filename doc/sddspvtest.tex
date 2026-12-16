@@ -65,6 +65,9 @@ ChangeLimit values are used with the \verb|-exitCondition| option.
                failed tests is printed.
                Without \verb|passValue| and \verb|failValue| the number of failed tests is
                written to the PV, so 0 means pass. A reading that is NaN fails.
+               Every write waits for completion and checks the value when the output
+               can be read. Refusal, timeout or a different value gives exit status 1,
+               including in a single test with \verb|-time=0,seconds|.
 
                If a tested PV cannot be reached at the start, loses its connection or does not
                reply in time, the test cannot be done. The program then writes the fail value

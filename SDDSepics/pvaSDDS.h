@@ -404,6 +404,7 @@ std::string GetFieldType(PVA_OVERALL *pva, long index);
 bool IsEnumFieldType(PVA_OVERALL *pva, long index);
 uint32_t GetElementCount(PVA_OVERALL *pva, long index);
 uint32_t GetPresentElementCount(PVA_OVERALL *pva, long index);
+bool GetSnapshotNumber(PVA_OVERALL *pva, long index, char *text, size_t size);
 std::string GetNativeDataType(PVA_OVERALL *pva, long index);
 std::string GetUnits(PVA_OVERALL *pva, long index);
 uint32_t GetEnumChoices(PVA_OVERALL *pva, long index, char ***choices);

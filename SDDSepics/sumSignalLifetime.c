@@ -1098,7 +1098,8 @@ long readSignals(BPM_DATA *bpm, long nBPMs, double pendIOTime, long *caErrors, s
   }
   tLocal = relativeTimeNow();
   for (j = 0; j < nBPMs; j++) {
-    if (!requested[j] || bpm[j].reading.severity == INVALID_ALARM)
+    if (!requested[j] || bpm[j].reading.severity == INVALID_ALARM ||
+        !isfinite(bpm[j].reading.value) || (everyReading && !isfinite(bpm[j].reading.value * bpm[j].scale)))
       continue;
     bpm[j].readingValid = 1;
     if (everyReading) {
@@ -1229,10 +1230,12 @@ long pooledSegmentFit(double *x, double *y, long n, long *boundary, long nb, dou
     sumSxy += Sxy;
     sumSyy += Syy;
   }
-  if (sumSxx <= 0)
+  if (!isfinite(sumSxx) || sumSxx <= 0)
     return 0;
   *slope = sumSxy / sumSxx;
   *rss = sumSyy - *slope * sumSxy;
+  if (!isfinite(*slope) || !isfinite(*rss))
+    return 0;
   if (offset) {
     for (j = 0; j <= nb; j++)
       offset[j] = seg[j].n > 0 ? seg[j].sy / seg[j].n - *slope * (seg[j].sx / seg[j].n) : 0;
@@ -1387,7 +1390,7 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
     for (k = k0[j]; k < k1[j]; k++)
       meanS[j] += bpm[j].S[k];
     meanS[j] /= n;
-    if (meanS[j] <= minimumSum) {
+    if (!isfinite(meanS[j]) || meanS[j] <= minimumSum) {
       meanS[j] = 0;
       continue;
     }
@@ -1458,17 +1461,27 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
       binValue = trealloc(binValue, sizeof(*binValue) * (binStart[nBins] + 1));
       maxValues = binStart[nBins] + 1;
     }
-    for (j = 0; j < nBPMs; j++)
-      if (meanS[j] > 0)
-        for (k = k0[j]; k < k1[j]; k++) {
-          b = (long)((bpm[j].t[k] - tMin) / binWidth);
-          binValue[binStart[b] + binFill[b]++] = bpm[j].S[k] / meanS[j] - 1;
-        }
-    /* Use only bins with samples from at least half the valid BPMs */
-    for (b = nGood = 0; b < nBins; b++) {
-      if (binCount[b] < nValid / 2 || binCount[b] < 1)
+    /* Each BPM contributes one mean per bin. Otherwise a faster BPM
+       can supply the whole quorum and dominate the common-mode median. */
+    for (j = 0; j < nBPMs; j++) {
+      if (meanS[j] <= 0)
         continue;
-      compute_median(&yBin[nGood], binValue + binStart[b], binCount[b]);
+      for (k = k0[j]; k < k1[j];) {
+        long first = k;
+        double sum = 0;
+        b = (long)((bpm[j].t[k] - tMin) / binWidth);
+        do {
+          sum += bpm[j].S[k++] / meanS[j] - 1;
+        } while (k < k1[j] && (long)((bpm[j].t[k] - tMin) / binWidth) == b);
+        if (isfinite(sum))
+          binValue[binStart[b] + binFill[b]++] = sum / (k - first);
+      }
+    }
+    /* Require at least half the distinct valid BPMs, rounding up. */
+    for (b = nGood = 0; b < nBins; b++) {
+      if (binFill[b] < (nValid + 1) / 2)
+        continue;
+      compute_median(&yBin[nGood], binValue + binStart[b], binFill[b]);
       xBin[nGood] = tMin + (b + 0.5) * binWidth;
       countBin[nGood] = binCount[b];
       binIndex[nGood] = b;
@@ -1542,7 +1555,10 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
     if (n < minimumSamples || x[n - 1] < freshSince ||
         !pooledSegmentFit(x, y, n, boundary, nb, &slope, &rss, NULL) || slope == 0)
       continue;
-    lifetime[nUsed++] = -1 / slope / unitsFactor;
+    lifetime[nUsed] = -1 / slope / unitsFactor;
+    if (!isfinite(lifetime[nUsed]))
+      continue;
+    nUsed++;
     totalSamples += n;
   }
   if (nUsed < minimumBPMs)
@@ -1550,6 +1566,8 @@ long computeLifetime(LIFETIME_RESULT *result, BPM_DATA *bpm, long nBPMs, double 
   compute_median(&result->lifetime, lifetime, nUsed);
   compute_percentile(&result->lowerQuartile, lifetime, nUsed, 25.0);
   compute_percentile(&result->upperQuartile, lifetime, nUsed, 75.0);
+  if (!isfinite(result->lifetime) || !isfinite(result->lowerQuartile) || !isfinite(result->upperQuartile))
+    return 0;
   result->bpmsUsed = nUsed;
   result->meanSamples = totalSamples / nUsed;
   result->fitInterval = tMax - tMin;

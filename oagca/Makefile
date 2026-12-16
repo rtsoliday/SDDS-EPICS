@@ -56,6 +56,8 @@ CUSTOM_LINK_PRODUCTS += cavget cavput cawait
 
 include ../Makefile.build
 
+$(OBJ_DIR)/pvaSDDS.$(OBJEXT): ../epicsNumeric.h
+
 $(OBJ_DIR)/cavget$(EXEEXT): $(cavget_OBJS) $(PROD_DEPS)
 	$(LINKEXE) $(OUTPUTEXE) $(cavget_OBJS) $(LDFLAGS) $(LIB_LINK_DIRS) $(PROD_LIBS) $(PROD_LIBS_SDDS) $(PROD_SYS_LIBS)
 

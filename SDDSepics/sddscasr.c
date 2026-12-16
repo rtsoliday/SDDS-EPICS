@@ -286,6 +286,7 @@
 #include "SDDS.h"
 #include "sddsInput.h"
 #include "SDDSepics.h"
+#include "../epicsNumeric.h"
 
 #ifdef USE_RUNCONTROL
 #  include <libruncontrol.h>
@@ -1949,8 +1950,11 @@ void sddscasaverestore(CONTROL_NAME *control_name, char *inputFile, char *output
         if (!daemon)
           exit(1);
         done = 0;
-      } else if (!SetPVValue(control_name, dryRun))
-        SDDS_Bomb("Error in setting pv data");
+      } else if (!SetPVValue(control_name, dryRun)) {
+        if (!daemon)
+          SDDS_Bomb("Error in setting pv data");
+        done = 0;
+      }
     }
     if (control_name->casave) {
       if (control_name->logFp)
@@ -2174,9 +2178,9 @@ static void ReadChannels(CONTROL_NAME *control_name) {
  */
 static void FormatValue(char *text, size_t size, CHANNEL_INFO *channelInfo, double value) {
   if (channelInfo->dataType == SDDS_DOUBLE && !channelInfo->isEnumPV)
-    snprintf(text, size, "%.15le", value);
+    formatSnapshotReal(text, size, value, 0);
   else if (channelInfo->dataType == SDDS_FLOAT)
-    snprintf(text, size, "%.6le", value);
+    formatSnapshotReal(text, size, value, 1);
   else
     snprintf(text, size, "%.0f", value);
 }
@@ -2206,9 +2210,18 @@ void ReadPVValue(CONTROL_NAME *control_name, char *outputFile) {
       else
         ReplaceString(&control_name->ValueString[i], getWaveformFileName(control_name, outputFile, control_name->IndirectName[i]));
     } else {
-      if (channelInfo->dataType != SDDS_STRING)
-        FormatValue(text, sizeof(text), channelInfo, *(double *)channelInfo->scalarBuffer);
-      else
+      if (channelInfo->dataType != SDDS_STRING) {
+        double value = *(double *)channelInfo->scalarBuffer;
+        FormatValue(text, sizeof(text), channelInfo, value);
+        /* CA presents int64 records as doubles. Ask for the original digits
+           only when a double can no longer distinguish consecutive values. */
+        if (channelInfo->dataType == SDDS_DOUBLE && fabs(value) >= 9007199254740992.0 &&
+            !caSnapshotNumber(control_name->ControlName[i], text, control_name->pendIOTime)) {
+          control_name->CAError[i] = 'y';
+          ReplaceString(&control_name->ValueString[i], "_NoValueAvailable_");
+          continue;
+        }
+      } else
         /*add quote before and after string values with spaces, to make the output results be the same
           as burtrb (otherwise, it is not necessary) */
         snprintf(text, sizeof(text), strchr((char *)channelInfo->scalarBuffer, ' ') ? "\"%.*s\"" : "%.*s",
@@ -2380,28 +2393,10 @@ long ReadDataAndSave(CONTROL_NAME *control_name, SDDS_DATASET *outTable, char *i
 /**
  * @brief Writes a whole number without a decimal point or exponent.
  *
- * @param text Receives the number, in a buffer of MAX_STRING_SIZE.  Digits beyond that are
- * left out, which still leaves a number that is out of the range of every integer field.
- * @param truncate If nonzero, the target is an integer field: a fraction is dropped, as the
- * IOC does for text such as "3.7".  If zero, only numbers that are written exactly are accepted.
- * @return 1 on success, 0 if value is not such a number.
+ * @return 1 for an exact expansion, 0 for a non-integer, -1 on overflow.
  */
 static long WholeNumberText(char *text, const char *value, long truncate) {
-  char digits[400], *end;
-  double number;
-
-  if (value[strspn(value, "0123456789+-.eE")])
-    return 0;
-  number = strtod(value, &end);
-  if (end == value || *end)
-    return 0;
-  if (!isfinite(number))
-    number = number > 0 ? DBL_MAX : -DBL_MAX;
-  if (!truncate && (number != trunc(number) || fabs(number) >= 1e37))
-    return 0;
-  snprintf(digits, sizeof(digits), "%.0f", trunc(number));
-  snprintf(text, MAX_STRING_SIZE, "%.*s", MAX_STRING_SIZE - 1, digits);
-  return 1;
+  return decimalInteger(text, value, truncate);
 }
 
 /**
@@ -2430,11 +2425,16 @@ static int PutScalarValue(CHANNEL_INFO *channelInfo, const char *value) {
       return ca_put(DBR_ENUM, channelInfo->channelID, &state);
     }
   } else if (caType != DBF_STRING && caType != DBF_FLOAT && !IsIntegerText(value)) {
-    if (WholeNumberText(caString, value, caType != DBF_DOUBLE))
+    long whole = WholeNumberText(caString, value, caType != DBF_DOUBLE);
+    if (whole > 0)
       return ca_put(DBR_STRING, channelInfo->channelID, caString);
+    if (whole < 0 && caType != DBF_DOUBLE)
+      return ECA_BADTYPE;
     number = strtod(value, &end);
     if (caType == DBF_DOUBLE && end != value && !*end && isfinite(number))
       return ca_put(DBR_DOUBLE, channelInfo->channelID, &number);
+    if (whole < 0)
+      return ECA_BADTYPE;
   }
   /* DBR_STRING puts read MAX_STRING_SIZE bytes, which may be more than
    * the restored value's allocation; send the same leading bytes from a
@@ -2472,7 +2472,7 @@ static int PutTextWaveform(CHANNEL_INFO *channelInfo, long count) {
       else if (number[i] < SCHAR_MIN || number[i] > UCHAR_MAX)
         inRange = 0;
       if (!IsIntegerText(channelInfo->stringValue[i]) &&
-          !WholeNumberText(whole + MAX_STRING_SIZE * i, channelInfo->stringValue[i], caType != DBF_DOUBLE))
+          WholeNumberText(whole + MAX_STRING_SIZE * i, channelInfo->stringValue[i], caType != DBF_DOUBLE) <= 0)
         integers = 0;
     }
     if (numbers && (caType == DBF_CHAR ? inRange : caType == DBF_DOUBLE && !integers))
@@ -2487,7 +2487,7 @@ static int PutTextWaveform(CHANNEL_INFO *channelInfo, long count) {
 }
 
 long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
-  long i, caErrors = 0, timedOut;
+  long i, caErrors = 0, timedOut, failedWrites = 0;
   CHANNEL_INFO *channelInfo;
   char **VS;
   struct dbr_ctrl_double *DV;
@@ -2526,6 +2526,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
               caErrors = 1;
 	  }
 	  if (caErrors) {
+            failedWrites++;
 	    fprintf(stderr, "Error, unable to set value of %s\n", control_name->ControlName[i]);
 	    if (control_name->logFp)
 	      fprintf(control_name->logFp, "Error, unable to set value of %s\n", control_name->ControlName[i]);
@@ -2550,6 +2551,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
 	  control_name->CAError[i] = 'n';
 	} else {
           if (PutScalarValue(&channelInfo[i], control_name->ValueString[i]) != ECA_NORMAL) {
+            failedWrites++;
 	    fprintf(stderr, "Error, unable to set value of %s\n", control_name->ControlName[i]);
 	    if (control_name->logFp)
 	      fprintf(control_name->logFp, "Error, unable to set value of %s\n", control_name->ControlName[i]);
@@ -2695,7 +2697,7 @@ long SetPVValue(CONTROL_NAME *control_name, long dryRun) {
     }
     free(VS);
   }
-  return 1;
+  return !failedWrites;
 }
 
 /**

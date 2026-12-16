@@ -31,7 +31,10 @@ usage: sddswput <inputfile>
     \verb|ushort|, \verb|ulong|, \verb|long64| and \verb|ulong64| are sent as
     \verb|double|. If an element cannot be sent exactly (beyond
     $2^{53}$, for example) or is outside the range of the PV's type, the program
-    prints an error and exits without setting that PV.
+    prints an error and exits without setting that PV. For integer inputs
+    the program checks the destination range and precision before writing.
+    When CA promotes an unsigned or wide integer waveform, the program may
+    need to read \verb|.FTVL| to establish whether a value fits.
 \end{itemize}
 
 \item \textbf{switches:}

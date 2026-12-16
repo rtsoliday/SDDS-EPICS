@@ -64,7 +64,8 @@ usage: sddspvacontrollaw <inputfile> [-searchPath=<dir-path>] [-actuatorColumn=<
   \item {\tt -controlLogFile} --- write actuator changes to a log file.
   \item {\tt -glitchLogFile} --- log data when RMS thresholds are exceeded.
   \item {\tt -CASecurityTest} --- verify write access to control PVs.
-  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars. All pages of a waveform test file are used, one for each waveform PV. A waveform file needs one row for each element. Only the PV given by {\tt WriteWaveformPV} may have more elements, if Index is 0, 1, 2 and so on. These, and the elements of an actuator waveform without a matching actuator, keep their values with integral control and are set to 0 with {\tt -proportional}. The program ends if a waveform PV that it writes is no longer connected.
+  \item {\tt -waveforms} --- specify waveform PVs to read or write in addition to scalars. All pages of a waveform test file are used, one for each waveform PV. A waveform file needs one row for each element. Only the PV given by {\tt WriteWaveformPV} may have more elements, if Index is 0, 1, 2 and so on. These, and the elements of an actuator waveform without a matching actuator, keep their values with integral control and are set to 0 with {\tt -proportional}. The program rereads the output waveform before every correction and ends if it disconnects.
+    A nonfinite waveform test element fails the test unless the element is ignored.
   \item {\tt -verbose} --- print extra information.
   \item {\tt -dryRun} --- compute corrections without writing to actuators.
 \end{itemize}

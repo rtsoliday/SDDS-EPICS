@@ -9,7 +9,8 @@
 
   Each contributing BPM must have a valid current reading and at least one
   usable sample since the previous update check. Repeated IOC timestamps
-  and readings with INVALID severity do not provide new data. If the
+  and readings with INVALID severity do not provide new data. The program
+  discards nonfinite samples and excludes nonfinite fits. If the
   timestamps of a BPM go back, the samples that agree less with the local
   clock are ignored. If too few
   BPMs qualify, the program skips the log row, diagnostic page and lifetime
@@ -60,7 +61,9 @@ usage: sumSignalLifetime <inputFile> [<outputFile>]
     A step must also reach five standard deviations in significance. The
     fit uses a common slope with a separate intercept for each segment.
     \verb|-stepBinWidth| sets the bin width (default 0.5 s). The fit omits
-    samples within one bin width of each detected step.
+    samples within one bin width of each detected step. Each bin requires
+    contributions from at least half the valid BPMs, rounded up. Each BPM
+    supplies the mean of its normalized samples to the median for that bin.
 
     A short window can miss a large step. If the median absolute deviation
     of successive differences is zero, the program estimates noise from
