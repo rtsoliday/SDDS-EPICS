@@ -307,6 +307,8 @@ where $x_0$ is the vector of initial values of measurement PVs (i.e. values befo
                in the waveforms. Each page of a waveform test file defines the test of
                one waveform PV, and all pages are used.
   \item {\tt -postChangeExecution=<string>} --- execute the specified command after applying control changes.
+               If the first line that it prints contains "error", the program ends with exit
+               status 1. On Windows, only the standard error output of the command is checked.
 \end{itemize}
 
 \item \textbf{examples:}

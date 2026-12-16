@@ -23,6 +23,7 @@
 #endif
 
 #include <cadef.h>
+#include <epicsTime.h>
 
 #include "mdb.h"
 #include "scan.h"
@@ -173,13 +174,11 @@ static long controlNames, commonSampleIndex, samplesWanted, *channelsSampled, co
   maxSampleIndex, readyToCollect = 0, slowControlNames, waveformControlNames, waveformLength = 0;
 static CHANNEL_INFO *chInfo;
 static double synchLimit = 0;
-static double StartTime, StartDay, StartHour, StartJulianDay, StartMonth, StartYear;
+static double zeroTime, StartTime, StartDay, StartHour, StartJulianDay, StartMonth, StartYear;
 static char *StartTimeStamp;
 
-/* offset in seconds between EPICS start-of-EPOCH and UNIX start-of-EPOCH */
-#define EPOCH_OFFSET 631173600
-/* total offset to local time */
-double timeOffset;
+/* offset in seconds between EPICS start-of-EPOCH and UNIX start-of-EPOCH.  Both are in UTC. */
+static const double timeOffset = POSIX_TIME_AT_EPICS_EPOCH;
 double *channelTimeOffset = NULL;
 SDDS_DATASET SDDS_timestamp;
 short verbose = 0;
@@ -194,7 +193,7 @@ int main(int argc, char **argv) {
   char **commentParameter, **commentText;
   long comments, validSamples, channel, precision, steps, step;
   int32_t *sampleNumberData = NULL;
-  double zeroTime, theTime, connectTimeout, nonConnectsHandled, *scaleFactor, timeLimit, endTime, interval;
+  double theTime, connectTimeout, nonConnectsHandled, *scaleFactor, timeLimit, endTime, interval;
   double timeLeft, *slowScaleFactor;
   short eraseFile;
   long i_arg, timeUnits, i = 0;
@@ -204,8 +203,6 @@ int main(int argc, char **argv) {
   chid *slowControlCHID = NULL, *controlCHID = NULL;
 
   SDDS_RegisterProgramName(argv[0]);
-
-  timeOffset = EPOCH_OFFSET - epicsSecondsWestOfUTC();
 
   argc = scanargs(&s_arg, argc, argv);
   if (argc == 1) {
@@ -410,7 +407,8 @@ int main(int argc, char **argv) {
    */
   endTime = (zeroTime = getTimeInSecs()) + timeLimit;
   nonConnectsHandled = 0;
-  maxSampleIndex = commonSampleIndex = callbacks = 0;
+  maxSampleIndex = commonSampleIndex = -1; /* index of the last sample, so there is none yet */
+  callbacks = 0;
 
   readyToCollect = 0;
 
@@ -422,7 +420,7 @@ int main(int argc, char **argv) {
   readyToCollect = 1; /* event handler will now process events */
   timeLeft = endTime - zeroTime;
   for (step = 0; timeLeft > 0 && step < steps; step++) {
-    commonSampleIndex = maxSampleIndex = 0;
+    commonSampleIndex = maxSampleIndex = -1;
     if (steps > 1 && verbose)
       fprintf(stderr, "step %ld\n", step);
     ResetSampleCounters();
@@ -458,6 +456,9 @@ int main(int argc, char **argv) {
                             step, steps);
     if ((validSamples = CheckTimeStampedData(chInfo, controlNames + waveformControlNames, synchLimit)) < 0)
       SDDS_Bomb("Problem aligning time stamped data");
+    /* Samples arrive until ca_pend_event() returns, so there may be more than were asked for */
+    if (validSamples > samplesWanted)
+      validSamples = samplesWanted;
 
     if (verbose)
       fprintf(stderr, "%ld aligned samples found\n", validSamples);
@@ -467,32 +468,22 @@ int main(int argc, char **argv) {
       sampleNumberData[i] = i;
     if (slowControlNames) {
       long code;
-      /* apply scale factors and adjust time values for slow samples */
       if (!(filledSlowData = SDDS_Malloc(sizeof(*filledSlowData) * slowControlNames)))
         SDDS_Bomb("memory allocation failure");
       for (channel = 0; channel < slowControlNames; channel++) {
         if (!(filledSlowData[channel] = SDDS_Malloc(sizeof(**filledSlowData) * validSamples)))
           SDDS_Bomb("memory allocation failure");
-        if (slowScaleFactor && (slowScaleFactor[channel] != 0))
-          for (i = 0; i < chInfo[channel + controlNames + waveformControlNames].sampleIndex; i++)
-            chInfo[channel + controlNames].dataValue[i] *= slowScaleFactor[channel];
-        for (i = 0; i < chInfo[channel + controlNames + waveformControlNames].sampleIndex; i++) {
-          if (i == 0)
-            /* this is necessary to avoid bizarre interpolation, as the initial sample
-                     * time for the "slow" channel may be a very long time ago (last time the
-                     * channel updated)
-                     */
-            chInfo[channel + controlNames + waveformControlNames].timeValue[i] = zeroTime;
-          else
-            chInfo[channel + controlNames + waveformControlNames].timeValue[i] += timeOffset;
-        }
+        CHANNEL_INFO *slow = chInfo + controlNames + waveformControlNames + channel;
+        if (!slow->sampleIndex)
+          fprintf(stderr, "Warning: no value was received for %s\n", slow->controlName);
         /* interpolate the slow data values at the timestamp values of the synchronous data */
         for (i = 0; i < validSamples; i++) {
-          filledSlowData[channel][i] = interp(chInfo[channel + controlNames + waveformControlNames].dataValue,
-                                              chInfo[channel + controlNames + waveformControlNames].timeValue,
-                                              chInfo[channel + controlNames + waveformControlNames].sampleIndex,
-                                              chInfo[0].timeValue[i],
-                                              0, 1, &code);
+          filledSlowData[channel][i] = slow->sampleIndex ? interp(slow->dataValue, slow->timeValue, slow->sampleIndex,
+                                                                  chInfo[0].timeValue[i], 0, 1, &code)
+                                                         : NAN;
+          /* The values are kept for the next step, so the scale factor goes to the result only */
+          if (slowScaleFactor && slowScaleFactor[channel] != 0)
+            filledSlowData[channel][i] *= slowScaleFactor[channel];
         }
       }
     }
@@ -631,7 +622,9 @@ int main(int argc, char **argv) {
   if (commentText)
     free(commentText);
   for (channel = 0; channel < waveformControlNames; channel++) {
-    free(chInfo[channel + controlNames].waveformData[i]);
+    for (i = 0; i < chInfo[channel + controlNames].samplesAllocated; i++)
+      free(chInfo[channel + controlNames].waveformData[i]);
+    free(chInfo[channel + controlNames].waveformData);
     free(waveformControlName[channel]);
     if (waveformReadbackName && waveformReadbackName[channel])
       free(waveformReadbackName[channel]);
@@ -835,12 +828,62 @@ void LogUnconnectedEvents(void) {
     exit(1);
   }
   for (i = 0; i < slowControlNames; i++) {
-    if (ca_state(chInfo[i + controlNames].channelID) == cs_conn)
+    if (ca_state(chInfo[i + controlNames + waveformControlNames].channelID) == cs_conn)
       continue;
     fprintf(stderr, "Fatal error: the following channel did not connect: %s\n",
-            chInfo[i + controlNames].controlName);
+            chInfo[i + controlNames + waveformControlNames].controlName);
     exit(1);
   }
+}
+
+/**
+ * @brief Doubles the number of samples that a channel has room for.
+ */
+static void growSamples(CHANNEL_INFO *info) {
+  long i, samples = 2 * info->samplesAllocated;
+
+  if (!(info->timeValue = SDDS_Realloc(info->timeValue, sizeof(*info->timeValue) * samples)))
+    SDDS_Bomb("memory allocation failure (reallocating time array)");
+  if (!info->waveformLength) {
+    if (!(info->dataValue = SDDS_Realloc(info->dataValue, sizeof(*info->dataValue) * samples)))
+      SDDS_Bomb("memory allocation failure (reallocating data array)");
+  } else {
+    if (!(info->waveformData = SDDS_Realloc(info->waveformData, sizeof(*info->waveformData) * samples)))
+      SDDS_Bomb("memory allocation failure (reallocating waveform array)");
+    for (i = info->samplesAllocated; i < samples; i++)
+      if (!(info->waveformData[i] = SDDS_Malloc(sizeof(*info->waveformData[i]) * info->waveformLength)))
+        SDDS_Bomb("memory allocation failure (reallocating waveform array)");
+  }
+  info->samplesAllocated = samples;
+}
+
+/**
+ * @brief Stores an event of a slow channel.
+ *
+ * All events count, also those between the steps, because the values at the times of the synchronous
+ * samples are found by interpolation between the events before and after them. ResetSampleCounters()
+ * keeps the last one for the next step.
+ *
+ * @param timeValue Time of the event in seconds since the start of the UNIX epoch.
+ */
+static void storeSlowSample(CHANNEL_INFO *info, double timeValue, double value) {
+  if (!info->firstValueSeen) {
+    info->firstValueSeen = 1;
+    /* this is necessary to avoid bizarre interpolation, as the initial sample
+     * time for the "slow" channel may be a very long time ago (last time the
+     * channel updated)
+     */
+    if (timeValue < zeroTime)
+      timeValue = zeroTime;
+  }
+  /* interp() needs rising times */
+  while (info->sampleIndex > 0 && timeValue <= info->timeValue[info->sampleIndex - 1])
+    info->sampleIndex--;
+  if (info->sampleIndex >= info->samplesAllocated)
+    growSamples(info);
+  info->timeValue[info->sampleIndex] = timeValue;
+  info->dataValue[info->sampleIndex] = value;
+  info->sampleIndex++;
 }
 
 void EventHandler(struct event_handler_args event) {
@@ -851,12 +894,23 @@ void EventHandler(struct event_handler_args event) {
 
   callbacks++;
 
-  if (commonSampleIndex >= samplesWanted)
+  if (event.status != ECA_NORMAL || !event.dbr)
     return;
 
   index = *((long *)event.usr);
   dbrValue = (struct dbr_time_double *)event.dbr;
   tsStamp = &(dbrValue->stamp);
+
+  if (index >= controlNames + waveformControlNames) {
+    if (verbose > 3)
+      fprintf(stderr, "EventHandler: %32s, time=%d.%d, value=%le\n",
+              chInfo[index].controlName, tsStamp->secPastEpoch, tsStamp->nsec, dbrValue->value);
+    storeSlowSample(&chInfo[index], tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + timeOffset, dbrValue->value);
+    return;
+  }
+
+  if (commonSampleIndex >= samplesWanted)
+    return;
 
   if (!chInfo[index].firstValueSeen) {
     chInfo[index].firstValueSeen = 1;
@@ -870,59 +924,34 @@ void EventHandler(struct event_handler_args event) {
     fprintf(stderr, "EventHandler: %32s, time=%d.%d, value=%le\n",
             chInfo[index].controlName, tsStamp->secPastEpoch, tsStamp->nsec, dbrValue->value);
 
-  if (chInfo[index].sampleIndex >= chInfo[index].samplesAllocated) {
-#ifdef DEBUG
-    printf("Reallocating memory for %s (sampleIndex=%ld, samplesAllocated=%ld)\n", chInfo[index].controlName,
-           chInfo[index].sampleIndex, chInfo[index].samplesAllocated);
-    printf("dataValue = %x, timeValue = %x\n", chInfo[index].dataValue, chInfo[index].timeValue);
-    fflush(stdout);
-#endif
-    if (!(chInfo[index].dataValue =
-            SDDS_Realloc(chInfo[index].dataValue,
-                         2 * sizeof(chInfo[index].dataValue[0]) * chInfo[index].samplesAllocated)) ||
-        !(chInfo[index].timeValue =
-            SDDS_Realloc(chInfo[index].timeValue,
-                         2 * sizeof(chInfo[index].timeValue[0]) * chInfo[index].samplesAllocated)))
-      SDDS_Bomb("memory allocation failure (reallocating slow data array)");
-    chInfo[index].samplesAllocated *= 2;
-#ifdef DEBUG
-    printf("Done reallocating memory for %s\n", chInfo[index].controlName);
-    printf("dataValue = %x, timeValue = %x\n", chInfo[index].dataValue, chInfo[index].timeValue);
-    fflush(stdout);
-#endif
-  }
+  if (chInfo[index].sampleIndex >= chInfo[index].samplesAllocated)
+    growSamples(&chInfo[index]);
 
   timeValue = chInfo[index].timeValue[chInfo[index].sampleIndex] = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec;
-  if (index >= controlNames + waveformControlNames) {
-    /* slow channel */
-    chInfo[index].dataValue[chInfo[index].sampleIndex] = dbrValue->value;
+  if (index < controlNames && channelTimeOffset)
+    chInfo[index].timeValue[chInfo[index].sampleIndex] =
+      (timeValue += channelTimeOffset[index]);
+  if (fabs(timeValue - chInfo[index].lastTimeValue) > synchLimit / 2) {
+    /* don't accept samples too close to the last sample
+       */
+    if (!chInfo[index].waveformLength)
+      chInfo[index].dataValue[chInfo[index].sampleIndex] = dbrValue->value;
+    else
+      memcpy(chInfo[index].waveformData[chInfo[index].sampleIndex],
+             &dbrValue->value,
+             sizeof(chInfo[index].waveformData[chInfo[index].sampleIndex][0]) * chInfo[index].waveformLength);
     chInfo[index].lastTimeValue = timeValue;
-    chInfo[index].sampleIndex++;
-  } else {
-    if (index < controlNames && channelTimeOffset)
-      chInfo[index].timeValue[chInfo[index].sampleIndex] =
-        (timeValue += channelTimeOffset[index]);
-    if (fabs(timeValue - chInfo[index].lastTimeValue) > synchLimit / 2) {
-      /* don't accept samples too close to the last sample
-         */
-      if (!chInfo[index].waveformLength)
-        chInfo[index].dataValue[chInfo[index].sampleIndex] = dbrValue->value;
-      else
-        memcpy(chInfo[index].waveformData[chInfo[index].sampleIndex],
-               &dbrValue->value,
-               sizeof(chInfo[index].waveformData[chInfo[index].sampleIndex][0]) * chInfo[index].waveformLength);
-      chInfo[index].lastTimeValue = timeValue;
-      if (chInfo[index].sampleIndex >= commonSamplesAllocated) {
-        channelsSampled = SDDS_Realloc(channelsSampled, 2 * sizeof(*channelsSampled) * commonSamplesAllocated);
-        memset(channelsSampled + commonSamplesAllocated, 0, sizeof(*channelsSampled) * commonSamplesAllocated);
-        commonSamplesAllocated *= 2;
-      }
-      if ((channelsSampled[chInfo[index].sampleIndex] += 1) == controlNames)
-        commonSampleIndex = chInfo[index].sampleIndex;
-      if (chInfo[index].sampleIndex > maxSampleIndex)
-        maxSampleIndex = chInfo[index].sampleIndex;
-      chInfo[index].sampleIndex++;
+    if (chInfo[index].sampleIndex >= commonSamplesAllocated) {
+      channelsSampled = SDDS_Realloc(channelsSampled, 2 * sizeof(*channelsSampled) * commonSamplesAllocated);
+      memset(channelsSampled + commonSamplesAllocated, 0, sizeof(*channelsSampled) * commonSamplesAllocated);
+      commonSamplesAllocated *= 2;
     }
+    /* a sample is complete when the last scalar or waveform PV has delivered it */
+    if ((channelsSampled[chInfo[index].sampleIndex] += 1) == controlNames + waveformControlNames)
+      commonSampleIndex = chInfo[index].sampleIndex;
+    if (chInfo[index].sampleIndex > maxSampleIndex)
+      maxSampleIndex = chInfo[index].sampleIndex;
+    chInfo[index].sampleIndex++;
   }
 }
 
@@ -938,7 +967,7 @@ long InitiateConnections(char **cName, long cNames,
 #ifdef DEBUG
   fprintf(stderr, "initiating connections for %ld control names\n", cNames);
 #endif
-  if (!(chInfo = (CHANNEL_INFO *)SDDS_Malloc(sizeof(*chInfo) * (cNames + slowCNames + wfCNames))))
+  if (!(chInfo = (CHANNEL_INFO *)SDDS_Calloc(cNames + slowCNames + wfCNames, sizeof(*chInfo))))
     return 0;
   if (!(channelsSampled = SDDS_Calloc(samplesWanted, sizeof(*channelsSampled))))
     return 0;
@@ -1383,12 +1412,23 @@ long getScalarMonitorDataModifiedWithOffset(char ***DeviceName, char ***ReadMess
   return 1;
 }
 
+/**
+ * @brief Prepares for the next step. The last value of each slow channel is kept.
+ */
 void ResetSampleCounters() {
   long i;
+  CHANNEL_INFO *slow = chInfo + controlNames + waveformControlNames;
   for (i = 0; i < commonSamplesAllocated; i++)
     channelsSampled[i] = 0;
   for (i = 0; i < controlNames; i++)
     chInfo[i].sampleIndex = 0;
   for (i = 0; i < waveformControlNames; i++)
     chInfo[i + controlNames].sampleIndex = 0;
+  for (i = 0; i < slowControlNames; i++) {
+    if (slow[i].sampleIndex > 1) {
+      slow[i].timeValue[0] = slow[i].timeValue[slow[i].sampleIndex - 1];
+      slow[i].dataValue[0] = slow[i].dataValue[slow[i].sampleIndex - 1];
+      slow[i].sampleIndex = 1;
+    }
+  }
 }

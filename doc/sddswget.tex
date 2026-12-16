@@ -34,7 +34,7 @@ usage: sddswget
 \begin{itemize}
   \item {\tt -PVnames=<name>[,<name>]} --- list waveform PVs on the command line.
   \item {\tt -inputStyle={wget|wmonitor|automatic}} --- choose how PV names are read from the input file.  Wmonitor style expects a \verb+WaveformPV+ column; wget style uses a \verb+WaveformPV+ parameter.
-  \item {\tt -pendIOtime=<seconds>} --- EPICS connection timeout.
+  \item {\tt -pendIOtime=<seconds>} --- EPICS connection timeout, also used for the answers of the PVs. PVs that are read with PVAccess have at least 5~s to answer once they are connected.
   \item {\tt -pipe[=input][,output]} --- standard SDDS Toolkit pipe option.
   \item {\tt -provider={ca|pva}} --- select EPICS Channel Access (default) or PVAccess.
 \end{itemize}

@@ -16,6 +16,7 @@
 #include "sddsInput.h"
 #include "scan.h"
 #include "SDDSepics.h"
+#include "pvaThreadSleep.h"
 #ifdef USE_RUNCONTROL
 #  include <libruncontrol.h>
 #endif
@@ -2175,26 +2176,6 @@ void AverageData(PVA_OVERALL *pva, LOGGER_DATA *logger) {
     logger->averagedSamples[j]++;
   }
 }
-
-#if defined(_WIN32)
-#  include <thread>
-#  include <chrono>
-int nanosleep(const struct timespec *req, struct timespec *rem) {
-  (void)rem;
-  if (!req) {
-    return (0);
-  }
-  /*
-   * Convert (tv_sec, tv_nsec) to microseconds.
-   * Note: tv_nsec is nanoseconds, not fractional seconds.
-   */
-  long long usec = (long long)req->tv_sec * 1000000LL + (long long)(req->tv_nsec / 1000L);
-  if (usec > 0) {
-    std::this_thread::sleep_for(std::chrono::microseconds(usec));
-  }
-  return (0);
-}
-#endif
 
 long pvaThreadSleep(long double seconds) {
   struct timespec delayTime;

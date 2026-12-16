@@ -238,6 +238,10 @@ void interrupt_handler(int sig);
 void rc_interrupt_handler(void);
 void abortSimplex(int sig);
 void executeSignalScript();
+static long runVarScript(double *pValue);
+static void saveOriginalValues(void);
+static void saveBestValues(double result, double *pValue);
+static void returnToSavedValues(void);
 
 #ifdef _WIN32
 #  include <windows.h>
@@ -313,7 +317,7 @@ static char *USAGE2 = "       [-runControlDescription={string=<string>|parameter
             present values of its PVs, so it is 0 in this file once the PVs have their best values, \n\
             and the limits of the knob are shifted accordingly. \n\
 -varScript  user given script for setting setpoint PVs. Must take arguments -tagList and\n\
-            -valueList. \n\
+            -valueList. At the end it is called once more with the best values. \n\
 -simplex    Give parameters of the simplex optimization. Each start or restart allows \n\
             <nCycles> cycles with up to <nEvals> evaluations of the function.  Defaults \n\
             are 1 restarts, 1 cycles, and 100 evaluations (iterations). \n\
@@ -343,6 +347,8 @@ static char *USAGE3 = "-1dscan     Give parameters of one dimensional scan optim
             of PV's specifying a range outside of which the feedback \n\
             is temporarily suspended. Column names are ControlName,\n\
             MinimumValue, MaximumValue. limit specifies the maximum times of testing.\n\
+            If the program ends early, because of failed tests or for another reason, it sets \n\
+            the best values that were measured, or the original values if there are none.\n\
 -extraLogFile provide PVs for extra logging, must have ControlName column.\n\
 -maximize   If maximize option is given, sddsoptimize maximize measurement by varying control\n\
             PVs and/or knobs. Otherwise, it minimize the measurement.\n\
@@ -396,6 +402,20 @@ typedef struct
   char *varScriptExtraOption;
   char *measScriptExtraOption;
 } CONTROL_NAME;
+
+/* Values that the PVs get if the program ends before it has set the final ones.  They are those from
+ * before the run until something was measured, and then those with the best result so far. */
+typedef struct
+{
+  short changed;    /* the PVs have, or may have, trial values */
+  short finished;   /* the final values are set */
+  short crashed;    /* the program ends because of a fault in its memory or code */
+  short measured;   /* the values are those with the best result */
+  double bestResult;
+  double *value;      /* value of each variable. Not used for knobs, unless there is a varScript. */
+  double **knobValue; /* values of the PVs of each knob */
+} SAVED_VALUES;
+static SAVED_VALUES savedValues;
 
 /*struct for readback name */
 typedef struct
@@ -1233,14 +1253,15 @@ int main(int argc, char **argv) {
     }
   } else {
     if (!param->dryRun) {
-      if (!param->varScript) {
-        if (param->verbose) {
-          fprintf(stdout, "Setting to best values.\n");
-          fflush(stdout);
-        }
-        if (WritePVValues(control, paramValue) > 0)
-          SDDS_Bomb("unable to set the PV values.");
+      if (param->verbose) {
+        fprintf(stdout, "Setting to best values.\n");
+        fflush(stdout);
       }
+      if (param->varScript) {
+        if (refuseSetpoints(control, paramValue) || !runVarScript(paramValue))
+          SDDS_Bomb("unable to set the values with the varScript.");
+      } else if (WritePVValues(control, paramValue) > 0)
+        SDDS_Bomb("unable to set the PV values.");
     } else {
       if (param->verbose) {
         fprintf(stdout, "pretending setting pvs...\n");
@@ -1248,6 +1269,7 @@ int main(int argc, char **argv) {
       }
     }
   }
+  savedValues.finished = 1;
   if (param->logFile) {
     if (!SDDS_UpdatePage(param->logData, 0) || !SDDS_Terminate(param->logData))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -1898,17 +1920,91 @@ long getMeasurementData(READBACK_NAME *readback, char *inputFile, unsigned long 
   return 1;
 }
 
-double localfunc(double *pValue, long *invalid) {
-  int i, nondigit = 0, sciFlag = 0, plusFlag = 0, minusFlag = 0, length = 0, totalLength = 0, periodFlag = 0, caErrors = 0;
+/**
+ * @brief Runs the varScript with one value for each variable.
+ *
+ * @return 1 on success, 0 if the script could not be run or returned an error message.
+ */
+static long runVarScript(double *pValue) {
+  char valueStr[100], message[1024], *setCommd;
+  long i, ok = 1, totalLength = 0;
+  FILE *output;
 #ifdef _WIN32
-  FILE *f_tmp, *f_tmp1;
-  char *tmpComm;
+  char *tmpfile = NULL;
+#else
+  void (*oldHandler[3])(int);
+#endif
+
+  setCommd = malloc(sizeof(char) * (strlen(param->varScript) + 1));
+  strcpy(setCommd, param->varScript);
+  for (i = 0; i < control->Variables; i++) {
+    sprintf(valueStr, "%21.15e", pValue[i]);
+    totalLength = strlen(valueStr) + strlen(setCommd) + 2;
+    setCommd = SDDS_Realloc(setCommd, sizeof(char) * totalLength);
+    strcat(setCommd, valueStr);
+    if (i < control->Variables - 1)
+      strcat(setCommd, " ");
+    else
+      strcat(setCommd, "\"");
+  }
+#ifdef _WIN32
+  cp_str(&tmpfile, tmpname(NULL));
+  setCommd = SDDS_Realloc(setCommd, sizeof(char) * (totalLength + strlen(tmpfile) + 25));
+  strcat(setCommd, " 2> ");
+  strcat(setCommd, tmpfile);
+#else
+  setCommd = SDDS_Realloc(setCommd, sizeof(char) * (totalLength + 25));
+  strcat(setCommd, " 2> /dev/stdout");
+#endif
+  if (param->verbose) {
+    fprintf(stdout, "The setting command is \"%s\"\n", setCommd);
+    fflush(stdout);
+  }
+#ifdef _WIN32
+  system(setCommd);
+  output = fopen(tmpfile, "r");
+#else
+  /*Ensure child script ignores signals intended for sddsoptimize */
+  oldHandler[0] = signal(SIGINT, SIG_IGN);
+  oldHandler[1] = signal(SIGTERM, SIG_IGN);
+  oldHandler[2] = signal(SIGQUIT, SIG_IGN);
+  output = popen(setCommd, "r");
+  signal(SIGINT, oldHandler[0]);
+  signal(SIGTERM, oldHandler[1]);
+  signal(SIGQUIT, oldHandler[2]);
+#endif
+  free(setCommd);
+  if (!output) {
+    fprintf(stderr, "Error: unable to run the varScript or to read its messages\n");
+    ok = 0;
+  } else {
+    if (fgets(message, sizeof(message), output) && wild_match(message, "*error*")) {
+      fprintf(stderr, "error message from varScript: %s\n", message);
+      ok = 0;
+    }
+#ifdef _WIN32
+    fclose(output);
+#else
+    pclose(output);
+#endif
+  }
+#ifdef _WIN32
+  remove(tmpfile);
+  free(tmpfile);
+#endif
+  return ok;
+}
+
+double localfunc(double *pValue, long *invalid) {
+  int i, nondigit = 0, sciFlag = 0, plusFlag = 0, minusFlag = 0, length = 0, periodFlag = 0, caErrors = 0;
+#ifdef _WIN32
+  FILE *f_tmp;
   char *tmpfile;
 #endif
   double sum = 0.0, ave = 0.0;
   FILE *handle;
   char message[1024];
-  char *message1, *lmessage1, *comd, *setCommd;
+  char *message1, *lmessage1, *comd;
   /*for (i=0;i<variables;i++)
     fprintf(stderr,"%s=%f,",PVName[i],pValue[i]);
     fprintf(stderr,"\n\n"); */
@@ -1916,7 +2012,6 @@ double localfunc(double *pValue, long *invalid) {
   handle = NULL;
   *invalid = 0;
 #ifdef _WIN32
-  tmpComm = NULL;
   tmpfile = NULL;
 #endif
 
@@ -1931,86 +2026,14 @@ double localfunc(double *pValue, long *invalid) {
     return DBL_MAX;
   }
   if (param->varScript && !param->dryRun) {
-    char valueStr[1024];
     if (param->verbose)
       fprintf(stdout, "running varScript...\n");
-    setCommd = malloc(sizeof(char) * (strlen(param->varScript) + 1));
-    strcpy(setCommd, param->varScript);
-    for (i = 0; i < control->Variables; i++) {
-      sprintf(valueStr, "%21.15e", pValue[i]);
-      totalLength = strlen(valueStr) + strlen(setCommd) + 2;
-      setCommd = SDDS_Realloc(setCommd, sizeof(char) * totalLength);
-      strcat(setCommd, valueStr);
-      if (i < control->Variables - 1)
-        strcat(setCommd, " ");
-      else
-        strcat(setCommd, "\"");
-    }
-    setCommd = SDDS_Realloc(setCommd, sizeof(char) * (totalLength + 25));
-#ifdef _WIN32
-    cp_str(&tmpfile, tmpname(NULL));
-    strcat(setCommd, " 2> ");
-    strcat(setCommd, tmpfile);
-    if (param->verbose) {
-      fprintf(stdout, "The setting command is \"%s\"\n", setCommd);
-      fflush(stdout);
-    }
-    system(setCommd);
-    if (!(f_tmp1 = fopen(tmpfile, "r"))) {
-      fclose(f_tmp1);
-      SDDS_Bomb("Error, can not open tmpfile");
-    }
-    if (fgets(message, sizeof(message), f_tmp1)) {
-      if (strlen(message) && wild_match(message, "*error*")) {
-        *invalid = 1;
-        fprintf(stderr, "error message: %s\n", message);
-        SDDS_Bomb("Error occurred in varScript call");
-      }
-    }
-    fclose(f_tmp1);
-    tmpComm = malloc(sizeof(char) * (strlen(tmpfile) + 20));
-    cp_str(&tmpComm, "rm -f ");
-    strcat(tmpComm, tmpfile);
-    system(tmpComm);
-    free(tmpComm);
-    free(tmpfile);
-    tmpComm = tmpfile = NULL;
-#else
-    strcat(setCommd, " 2> /dev/stdout");
-    if (param->verbose) {
-      fprintf(stdout, "\nvarScript: %s\n", setCommd);
-      fflush(stdout);
-    }
-
-    /*Ensure child script ignores signals intended for sddsoptimize */
-    signal(SIGINT, SIG_IGN);
-    signal(SIGTERM, SIG_IGN);
-#  ifndef _WIN32
-    signal(SIGQUIT, SIG_IGN);
-#  endif
-    handle = popen(setCommd, "r");
-    signal(SIGINT, abortSimplex);
-    signal(SIGTERM, abortSimplex);
-#  ifndef _WIN32
-    signal(SIGQUIT, abortSimplex);
-#  endif
-
-    free(setCommd);
-    if (handle == NULL) {
+    if (!savedValues.changed)
+      saveOriginalValues();
+    if (!runVarScript(pValue)) {
       *invalid = 1;
-      SDDS_Bomb("Error: popen call failed");
+      SDDS_Bomb("Error occurred in varScript call");
     }
-    if (!feof(handle)) {
-      if (fgets(message, sizeof(message), handle)) {
-        if (strlen(message) && wild_match(message, "*error*")) {
-          *invalid = 1;
-          fprintf(stderr, "error message from varScript: %s\n", message);
-          SDDS_Bomb("Error occurred in varScript call");
-        }
-      }
-    }
-    pclose(handle);
-#endif
 #ifdef USE_RUNCONTROL
     if (control->PauseAfterChange > 0) {
       if (rcParam.PV) {
@@ -2140,13 +2163,9 @@ double localfunc(double *pValue, long *invalid) {
     }
     *invalid = 0;
     fclose(f_tmp);
-    tmpComm = malloc(sizeof(char) * (strlen(tmpfile) + 20));
-    cp_str(&tmpComm, "rm -f ");
-    strcat(tmpComm, tmpfile);
-    system(tmpComm);
-    free(tmpComm);
+    remove(tmpfile);
     free(tmpfile);
-    tmpComm = tmpfile = NULL;
+    tmpfile = NULL;
 #else
     strcat(comd, " 2> /dev/stdout");
 
@@ -2280,6 +2299,8 @@ double localfunc(double *pValue, long *invalid) {
       rcdsMinAbort(1);
     }
   }
+  if (!param->dryRun)
+    saveBestValues(ave, pValue);
   if (param->logFile) {
     if (param->count >= rowLimit && !SDDS_LengthenTable(param->logData, rowLimit += 1000))
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -2778,6 +2799,8 @@ long WritePVValues(CONTROL_NAME *control, double *pValue) {
     return 0;
   if (refuseSetpoints(control, pValue))
     return 1;
+  if (!savedValues.changed)
+    saveOriginalValues();
 
   for (i = 0; i < control->Knobs; i++) {
     k = control->Knob[i].pvIndex;
@@ -2802,6 +2825,159 @@ long WritePVValues(CONTROL_NAME *control, double *pValue) {
     ca_poll();
   }
   return caErrors;
+}
+
+/**
+ * @brief Saves the values from before the run. Called before the first change.
+ *
+ * The values of a varScript cannot be read. The initial values of the variable file are used for it.
+ */
+static void saveOriginalValues(void) {
+  long i;
+  KNOB *knob;
+
+  if (!(savedValues.value = calloc(control->Variables, sizeof(*savedValues.value))) ||
+      (control->Knobs && !(savedValues.knobValue = calloc(control->Knobs, sizeof(*savedValues.knobValue)))))
+    SDDS_Bomb("memory allocation failure");
+  for (i = 0; i < control->Variables; i++)
+    savedValues.value[i] = param->varScript ? control->InitialValue[i] : NAN;
+  if (!param->varScript) {
+    for (i = 0; i < control->Knobs; i++) {
+      knob = &control->Knob[i];
+      if (!(savedValues.knobValue[i] = calloc(knob->variables, sizeof(**savedValues.knobValue))))
+        SDDS_Bomb("memory allocation failure");
+      if (ReadScalarValues(knob->ControlPV, NULL, NULL, savedValues.knobValue[i], knob->variables,
+                           knob->ControlPVchid, param->pendIOTime))
+        SDDS_Bomb("problem reading present values of knob PV variables");
+    }
+    for (i = 0; i < control->Variables; i++)
+      if (!control->KnobFlag[i])
+        ca_get(DBR_DOUBLE, control->ChannelID[i], &savedValues.value[i]);
+    ca_pend_io(param->pendIOTime);
+    for (i = 0; i < control->Variables; i++)
+      if (!control->KnobFlag[i] && isnan(savedValues.value[i])) {
+        fprintf(stderr, "Warning: %s could not be read. Its initial value is used as the original one.\n",
+                control->ControlName[i]);
+        savedValues.value[i] = control->InitialValue[i];
+      }
+  }
+  savedValues.changed = 1;
+}
+
+/**
+ * @brief Saves the present values if their result is the best so far, that is the lowest.
+ *
+ * The PVs of a knob are saved as they are, because the value of a knob is relative to them.
+ */
+static void saveBestValues(double result, double *pValue) {
+  long i;
+
+  if (!savedValues.changed || !isfinite(result) || (savedValues.measured && result >= savedValues.bestResult))
+    return;
+  savedValues.bestResult = result;
+  savedValues.measured = 1;
+  memcpy(savedValues.value, pValue, sizeof(*pValue) * control->Variables);
+  if (!param->varScript)
+    for (i = 0; i < control->Knobs; i++)
+      memcpy(savedValues.knobValue[i], control->Knob[i].values, sizeof(*control->Knob[i].values) * control->Knob[i].variables);
+}
+
+/**
+ * @brief Sends a value to a PV. A problem is reported, but does not end the program.
+ */
+static void returnPV(char *name, chid channel, double value) {
+  int status;
+
+  if (ca_state(channel) != cs_conn)
+    fprintf(stderr, "Warning: %s is not set to %.15g, because it is not connected\n", name, value);
+  else if ((status = ca_put(DBR_DOUBLE, channel, &value)) != ECA_NORMAL)
+    fprintf(stderr, "Warning: %s is not set to %.15g: %s\n", name, value, ca_message(status));
+}
+
+/**
+ * @brief Returns the PVs of a knob to their saved values, without steps that are larger than StepSize.
+ */
+static void returnKnob(KNOB *knob, double *value) {
+  long i, j, steps = 1;
+  double *present, limit;
+
+  if (!(present = calloc(knob->variables, sizeof(*present)))) {
+    fprintf(stderr, "Warning: the PVs of %s are not set: memory allocation failure\n", knob->knobName);
+    return;
+  }
+  if (knob->stepSize) {
+    for (i = 0; i < knob->variables; i++) {
+      present[i] = NAN;
+      if (ca_state(knob->ControlPVchid[i]) == cs_conn)
+        ca_get(DBR_DOUBLE, knob->ControlPVchid[i], &present[i]);
+    }
+    ca_pend_io(param->pendIOTime);
+    for (i = 0; i < knob->variables; i++) {
+      if (isnan(present[i])) {
+        fprintf(stderr, "Warning: %s is not set to %.15g, because it could not be read\n", knob->ControlPV[i], value[i]);
+      } else if ((limit = knob->stepSize * fabs(knob->gain * knob->Weight[i])) > 0) {
+        /* leave room for rounding errors */
+        steps = MAX(steps, (long)ceil(fabs(value[i] - present[i]) / limit - 1e-9));
+      }
+    }
+  }
+  for (j = 1; j <= steps; j++) {
+    for (i = 0; i < knob->variables; i++)
+      if (!isnan(present[i]))
+        returnPV(knob->ControlPV[i], knob->ControlPVchid[i],
+                 j == steps ? value[i] : present[i] + (value[i] - present[i]) * j / steps);
+    ca_flush_io();
+    if (j < steps && knob->rampPause > 0)
+      ca_pend_event(knob->rampPause);
+  }
+  free(present);
+}
+
+/**
+ * @brief Returns the PVs to the saved values if the program ends before it has set the final ones.
+ *
+ * Called at exit. Nothing here may call exit() again, so problems are only reported.
+ */
+static void returnToSavedValues(void) {
+  long i;
+  double dummy;
+
+  if (!savedValues.changed || savedValues.finished)
+    return;
+  savedValues.finished = 1;
+  if (savedValues.crashed) {
+    fprintf(stderr, "Warning: the last trial values are still set\n");
+    return;
+  }
+  /* A signal ends the program at once now, without another exit() */
+  signal(SIGINT, SIG_DFL);
+  signal(SIGTERM, SIG_DFL);
+#ifndef _WIN32
+  signal(SIGQUIT, SIG_DFL);
+  signal(SIGHUP, SIG_DFL);
+#endif
+  fprintf(stderr, "Setting the %s\n",
+          savedValues.measured ? "best values that were measured" : param->varScript ? "initial values of the variable file" : "original values");
+  fflush(stderr);
+  if (param->varScript) {
+    if (!runVarScript(savedValues.value))
+      fprintf(stderr, "Warning: the varScript may not have set them\n");
+    return;
+  }
+  for (i = 0; i < control->Knobs; i++)
+    returnKnob(&control->Knob[i], savedValues.knobValue[i]);
+  for (i = 0; i < control->Variables; i++)
+    if (!control->KnobFlag[i])
+      returnPV(control->ControlName[i], control->ChannelID[i], savedValues.value[i]);
+  /* The answer to a request that follows the values shows that the servers have them */
+  for (i = 0; i < control->Variables; i++)
+    if (!control->KnobFlag[i] && ca_state(control->ChannelID[i]) == cs_conn)
+      ca_get(DBR_DOUBLE, control->ChannelID[i], &dummy);
+  for (i = 0; i < control->Knobs; i++)
+    if (control->Knob[i].variables && ca_state(control->Knob[i].ControlPVchid[0]) == cs_conn)
+      ca_get(DBR_DOUBLE, control->Knob[i].ControlPVchid[0], &dummy);
+  if (ca_pend_io(param->pendIOTime) != ECA_NORMAL)
+    fprintf(stderr, "Warning: not all PVs have answered\n");
 }
 
 long SetKnobArray(char **knobFile, long knobFiles, CONTROL_NAME *control) {
@@ -3250,6 +3426,13 @@ void executeSignalScript() {
 
 void interrupt_handler(int sig) {
   executeSignalScript();
+  /* After a fault, the saved values may be wrong as well */
+  if (sig == SIGILL || sig == SIGABRT || sig == SIGFPE || sig == SIGSEGV)
+    savedValues.crashed = 1;
+#ifndef _WIN32
+  if (sig == SIGTRAP || sig == SIGBUS)
+    savedValues.crashed = 1;
+#endif
   exit(1);
 }
 
@@ -3274,7 +3457,10 @@ void rc_interrupt_handler(void) {
   if (ca)
     ca_attach_context(ca_current_context());
 #endif
+  if (!ca && savedValues.changed && !savedValues.finished)
+    fprintf(stderr, "Warning: the last trial values are still set\n");
   if (ca) {
+    returnToSavedValues();
 #ifdef USE_RUNCONTROL
     if (rcParam.PV) {
       rcParam.status = runControlExit(rcParam.handle, &(rcParam.rcInfo));

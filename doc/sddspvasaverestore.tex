@@ -84,7 +84,7 @@ usage: sddspvasaverestore <inputfile> <outputRoot> [-pipe=[input|output]]
   \item {\tt -strict} --- require connected PV readings to match the
     \verb|ExpectNumeric| metadata. Without this option, mismatches are accepted
     for compatibility with older input files and the actual PV type is used.
-  \item {\tt -pendIOTime=<seconds>} --- maximum time to wait for connections and value returns.
+  \item {\tt -pendIOTime=<seconds>} --- maximum time to wait for connections and value returns. PVs that are read with PVAccess have at least 5~s to answer once they are connected.
   \item {\tt -semaphore=<filename>} --- flag file written when connections are complete.
   \item {\tt -pidFile=<file>} --- file to store process ID.
   \item {\tt -logFile=<file>} --- log file for program messages.

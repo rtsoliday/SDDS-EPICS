@@ -137,6 +137,9 @@
 #include "SDDSepics.h"
 #include <cadef.h>
 #include <alarm.h>
+#include <epicsMutex.h>
+#include <epicsThread.h>
+#include <epicsTime.h>
 /* If you get an error compiling this next few lines it
    means that the number or elements in alarmSeverityString
    and/or alarmStatusString have to change to match those
@@ -343,7 +346,6 @@ static double pendEventTime = DEFAULT_PEND_EVENT;
 
 typedef struct
 {
-  short logPending;
   short isString;
   short isArray;
   char *controlName, *description;
@@ -352,10 +354,8 @@ typedef struct
   long lastSeverity, lastRow, lastStatus;
   double lastChangeTime;
   double lastChangeTimeWS;
-  /* values to be passed to LogEventToFile from RelatedValueEventHandler */
-  long index;
-  double theTime, theTimeWS, Hour, HourIOC, duration;
-  short statusIndex, severityIndex;
+  /* number of events that wait for their related value */
+  long waitingEvents;
   /* used with channel access routines to give index via callback: */
   long usrValue;
   double value;
@@ -373,6 +373,17 @@ typedef struct
   long sddsColumn;
 } CHANNEL_INFO;
 
+/* An event of a scalar PV, as it goes to the output file */
+typedef struct log_event
+{
+  struct log_event *next;
+  long index;
+  double theTime, theTimeWS, Hour, HourIOC;
+  short statusIndex, severityIndex;
+  double value;
+  char stringValue[MAX_STRING_SIZE];
+} LOG_EVENT;
+
 long GetControlNames(char *file, char ***name0, char ***readbackName0, char ***readbackUnits0, char ***relatedName0, char ***description0, double **tolerance0, short **expectNumeric0, char ***expectFieldType0, int32_t **expectElements0);
 long SetupLogFile(SDDS_DATASET *logSet, char *output, char *input,
                   char **controlName, char **readbackName, char **readbackUnits, char **description, char **relatedName,
@@ -388,11 +399,15 @@ long InitiateConnections(char **cName, char **relatedName, char **description,
 void EventHandler(struct event_handler_args event);
 void StringEventHandler(struct event_handler_args event);
 void WaveformEventHandler(struct event_handler_args event);
-void RelatedValueEventHandler(struct event_handler_args event);
+void RelatedValueEventHandler(struct event_handler_args args);
 long SetupEventCallbacks(void);
 void LogUnconnectedEvents(void);
-void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, double HourIOC, double duration,
-                    short statusIndex, short severityIndex, char *relatedValueString);
+void LogEventToFile(const LOG_EVENT *event, const char *relatedValueString);
+static void LogChannelEvent(long index, double theTime, double theTimeWS, double Hour, double HourIOC,
+                            short statusIndex, short severityIndex);
+static void MonitorEventHandler(struct event_handler_args event);
+static void LogPresentValue(long index, double theTime, double Hour, short statusIndex, short severityIndex,
+                            const char *relatedValueString);
 void LogWaveformEventToFile(long index, long actualCount, double theTime, double theTimeWS, double Hour, double HourIOC, double duration,
                             short statusIndex, short severityIndex);
 long CheckForRequiredElements(char *filename, unsigned long mode);
@@ -410,15 +425,22 @@ static long iControlNameIndex = -1, iAlarmStatusIndex = -1, iAlarmSeverityIndex 
             iHourIOC = -1, iValue = -1, iTime = -1, iTimeWS = -1, iStringValue = -1,
             iWaveformIndex = -1, iWaveformLength = -1;
 static long logfileRow = 0;
-static double startTime, startHour, hourOffset = 0, timeZoneOffset = 0;
+static double startTime, startHour, hourOffset = 0;
 static short eventOccurred = 0;
 static double HourAdjust = 0;
-static short disableLog = 0;
+/* Lock for the output file, chInfo and the variables that go with them, see lockLog() */
+static epicsMutexId logMutex = NULL;
+static volatile epicsThreadId logMutexOwner = NULL;
+/* Events that wait for their related value, in the order of their arrival */
+static LOG_EVENT *waitingEvents = NULL;
+/* LOG_FINISHING: only related values are still accepted. LOG_CLOSED: nothing is. */
+#define LOG_OPEN 0
+#define LOG_FINISHING 1
+#define LOG_CLOSED 2
+static volatile short logState = LOG_OPEN;
 static short sddslogger = 0;
 double lastLogTime = 0;
 double lastLogTimeWS = 0;
-/* offset in seconds between EPICS start-of-EPOCH and UNIX start-of-EPOCH */
-#define EPOCH_OFFSET 631173600
 
 unsigned long outputMode = 0;
 #define EXPLICIT 0x0001U
@@ -443,6 +465,9 @@ unsigned long outputMode = 0;
   #define DEBUGSDDS 1
 */
 int runControlPingWhileSleep(double sleepTime);
+static void lockLog(void);
+static void unlockLog(void);
+static void stopLog(void);
 static long finishLogFile(void);
 static long allocateWaveform(CHANNEL_INFO *info, long length);
 static void ReadCurrentValues(double timeout);
@@ -482,8 +507,6 @@ int main(int argc, char **argv) {
 
   SDDS_RegisterProgramName(argv[0]);
 
-  timeZoneOffset = epicsSecondsWestOfUTC();
-  //timeZoneOffsetInHours = epicsSecondsWestOfUTC() / 3600.0;
   pendEventTime = DEFAULT_PEND_EVENT;
   verbose = 0;
   timeDuration = 0;
@@ -501,6 +524,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s", USAGE_WARNING);
     return (1);
   }
+
+  logMutex = epicsMutexMustCreate();
 
 #ifdef EPICS313
   ca_task_initialize();
@@ -849,7 +874,6 @@ int main(int argc, char **argv) {
 
   eventOccurred = 0;
   HourAdjust = startHour - startTime / 3600.0 - hourOffset;
-  //HourIOCAdjust = HourAdjust + EPOCH_OFFSET / 3600.0 - timeZoneOffsetInHours;
 
 #ifdef USE_RUNCONTROL
   if (rcParam.PV) {
@@ -901,8 +925,10 @@ int main(int argc, char **argv) {
     HourNow = getHourOfDay();
     if (dailyFiles && (HourNow < LastHour)) {
       /* must start a new file */
-      disableLog = 1;
-      if (!SDDS_Terminate(&logDataset)) {
+      /* The callbacks wait until the new file is ready. If the program ends here, rc_interrupt_handler()
+       * releases the lock. */
+      lockLog();
+      if (!SDDS_UpdatePage(&logDataset, FLUSH_TABLE) || !SDDS_Terminate(&logDataset)) {
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         return (1);
       }
@@ -930,11 +956,10 @@ int main(int argc, char **argv) {
         } else {
           chInfo[i].value = chInfo[i].currentValue;
           strcpy(chInfo[i].stringValue, chInfo[i].currentString);
-          LogEventToFile(i, theTimeWS, theTimeWS, Hour, Hour, theTimeWS - chInfo[i].lastChangeTimeWS,
-                         chInfo[i].lastStatus, chInfo[i].lastSeverity, NULL);
+          LogPresentValue(i, theTimeWS, Hour, chInfo[i].lastStatus, chInfo[i].lastSeverity, NULL);
         }
       }
-      disableLog = 0;
+      unlockLog();
     }
     if (inhibit && QueryInhibitDataCollection(InhibitPV, &inhibitID, InhibitPendIOTime, 0)) {
       if (verbose)
@@ -973,11 +998,14 @@ int main(int argc, char **argv) {
     if (sigint)
       break; /* interrupted: fall through to flush and terminate the log file */
 
+    lockLog();
     if (eventOccurred && !SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) {
       SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+      unlockLog();
       return (1);
     }
     eventOccurred = 0;
+    unlockLog();
     if (watchInput) {
       if (file_is_modified(inputFile, &linkname, &input_filestat))
         break;
@@ -999,15 +1027,62 @@ int main(int argc, char **argv) {
 }
 
 /**
+ * @brief Takes the lock for the output file and for everything that CA callbacks use.
+ *
+ * Channel Access calls back on other threads while the main thread writes or changes the file.
+ * The lock must not be held in ca_pend_event() or at the end of the CA context, as both may wait
+ * for callbacks.
+ */
+static void lockLog(void) {
+  epicsMutexMustLock(logMutex);
+  logMutexOwner = epicsThreadGetIdSelf();
+}
+
+static void unlockLog(void) {
+  logMutexOwner = NULL;
+  epicsMutexUnlock(logMutex);
+}
+
+/**
+ * @brief Ends the run after an error while a row was made. The log must be locked.
+ *
+ * This may be a thread of Channel Access, which cannot end the program itself. The main thread
+ * writes what there is, closes the file, and returns 1.
+ */
+static void stopLog(void) {
+  SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
+  logState = LOG_CLOSED;
+  sigint = 1;
+}
+
+/**
  * @brief Writes any logged rows not yet written to the output file and terminates the file.
  *
  * Used both at normal completion and when the program is interrupted (SIGINT, SIGTERM, SIGQUIT),
- * so that events buffered since the last periodic update are not lost.
+ * so that events buffered since the last periodic update are not lost. Events that still wait
+ * for their related value get up to one second, and are then logged without it.
  *
  * @return 1 on success, 0 if writing or terminating the file failed.
  */
 static long finishLogFile(void) {
-  long ok = 1;
+  long ok = 1, i;
+  LOG_EVENT *event;
+
+  lockLog();
+  if (logState == LOG_OPEN)
+    logState = LOG_FINISHING;
+  unlockLog();
+  for (i = 0; i < 10 && waitingEvents && logState == LOG_FINISHING; i++)
+    ca_pend_event(0.1);
+
+  lockLog();
+  while ((event = waitingEvents)) {
+    waitingEvents = event->next;
+    if (logState == LOG_FINISHING)
+      LogEventToFile(event, ca_message(ECA_TIMEOUT));
+    free(event);
+  }
+  logState = LOG_CLOSED;
   if (!SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
     ok = 0;
@@ -1016,12 +1091,34 @@ static long finishLogFile(void) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
     ok = 0;
   }
+  unlockLog();
   return ok;
+}
+
+/**
+ * @brief Logs the value in chInfo of a scalar PV, for a row that does not come from an event.
+ *
+ * @param theTime Time of the row, which is also used as that of the IOC.
+ */
+static void LogPresentValue(long index, double theTime, double Hour, short statusIndex, short severityIndex,
+                            const char *relatedValueString) {
+  LOG_EVENT event;
+
+  event.next = NULL;
+  event.index = index;
+  event.theTime = event.theTimeWS = theTime;
+  event.Hour = event.HourIOC = Hour;
+  event.statusIndex = statusIndex;
+  event.severityIndex = severityIndex;
+  event.value = chInfo[index].value;
+  strcpy(event.stringValue, chInfo[index].stringValue);
+  LogEventToFile(&event, relatedValueString);
 }
 
 void LogUnconnectedEvents(void) {
   long i;
   double theTimeWS, Hour;
+  lockLog();
   Hour = startHour + ((theTimeWS = getTimeInSecs()) - startTime) / 3600.0 - hourOffset;
   for (i = 0; i < controlNames; i++) {
     if (ca_state(chInfo[i].channelID) == cs_conn)
@@ -1042,10 +1139,12 @@ void LogUnconnectedEvents(void) {
       if (chInfo[i].isString)
         chInfo[i].stringValue[0] = '\0';
       /* log this "event" as a TIMEOUT with INVALID status */
-      LogEventToFile(i, theTimeWS, theTimeWS, Hour, Hour, theTimeWS - startTime,
-                     TIMEOUT_ALARM, INVALID_ALARM, "");
+      LogPresentValue(i, theTimeWS, Hour, TIMEOUT_ALARM, INVALID_ALARM, "");
+      chInfo[i].lastSeverity = INVALID_ALARM;
+      chInfo[i].lastStatus = TIMEOUT_ALARM;
     }
   }
+  unlockLog();
   ca_pend_event(0.0001);
 }
 
@@ -1053,12 +1152,9 @@ void EventHandler(struct event_handler_args event) {
   struct dbr_time_double *dbrValue;
   double Hour, theTime, theTimeWS, HourIOC;
   long index;
-  short statusIndex, severityIndex, logEvent;
+  short statusIndex, severityIndex, logEvent, alarmChanged;
   TS_STAMP *tsStamp;
 
-  if (disableLog) {
-    return;
-  }
   /* Hour = startHour + ((theTime=getTimeInSecs())-startTime)/3600.0 - hourOffset; */
   Hour = (theTimeWS = getTimeInSecs()) / 3600.0 + HourAdjust;
 
@@ -1071,8 +1167,7 @@ void EventHandler(struct event_handler_args event) {
   statusIndex = (short)dbrValue->status;
   severityIndex = (short)dbrValue->severity;
   tsStamp = &(dbrValue->stamp);
-  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + EPOCH_OFFSET - timeZoneOffset;
-  //HourIOC = theTime / 3600.0 + HourIOCAdjust;
+  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + POSIX_TIME_AT_EPICS_EPOCH;
   HourIOC = theTime / 3600.0 + HourAdjust;
 
 #ifdef DEBUG
@@ -1085,7 +1180,7 @@ void EventHandler(struct event_handler_args event) {
           alarmSeverityString[severityIndex]);
 #endif
   if (!(outputMode & LOGINITIAL)) {
-    if (chInfo[index].lastRow == -2 && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
+    if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
       /* Channel valid but with no previous callbacks received--most valid channels come through here. */
       /* Don't log initial invalid or no-alarm state.  */
       chInfo[index].lastRow = -1; /* indicates initial callback received but nothing logged */
@@ -1097,11 +1192,12 @@ void EventHandler(struct event_handler_args event) {
       return;
     }
   }
-  if (chInfo[index].lastRow == -2) {
+  if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents) {
     //Use the workstation time when logging the initial value. The IOC timestamp is the last time the PV changed.
     theTime = theTimeWS;
   }
-  if (chInfo[index].lastRow == -1 && severityIndex == NO_ALARM && chInfo[index].lastSeverity == INVALID_ALARM) {
+  if (chInfo[index].lastRow == -1 && !chInfo[index].waitingEvents && severityIndex == NO_ALARM &&
+      chInfo[index].lastSeverity == INVALID_ALARM) {
     /* Don't log initial NO_ALARM "alarm" following INVALID_ALARM.  However, record the NO_ALARM
        * severity for future use.
        */
@@ -1112,14 +1208,10 @@ void EventHandler(struct event_handler_args event) {
 #endif
     return;
   }
-  if (chInfo[index].logPending && chInfo[index].severityIndex > severityIndex) {
-    /* a write is pending for a more severe alarm, so ignore this one. */
-#ifdef DEBUG
-    fprintf(stderr, "write pending: event is not being logged.\n");
-#endif
-    return;
-  }
-  if ((chInfo[index].lastRow >= 0) &&
+  /* With -logAlarms, a change of the alarm is logged even if the value is the same */
+  alarmChanged = (outputMode & LOGALARMS) &&
+                 (chInfo[index].lastSeverity != severityIndex || chInfo[index].lastStatus != statusIndex);
+  if ((chInfo[index].lastRow >= 0 || chInfo[index].waitingEvents) && !alarmChanged &&
       (fabs(chInfo[index].value - (double)dbrValue->value) < chInfo[index].tolerance)) {
 #ifdef DEBUG
     fprintf(stderr, "event ignored: change is too small\n");
@@ -1140,49 +1232,19 @@ void EventHandler(struct event_handler_args event) {
     fprintf(stderr, "event is being logged.\n");
 #endif
     chInfo[index].value = (double)dbrValue->value;
-    if (chInfo[index].relatedControlName) {
-      /* save values pertinent to this alarm.
-           */
-      chInfo[index].logPending = 1;
-      chInfo[index].index = index;
-      chInfo[index].theTime = theTime;
-      chInfo[index].theTimeWS = theTimeWS;
-      chInfo[index].Hour = Hour;
-      chInfo[index].HourIOC = HourIOC;
-      chInfo[index].duration = theTime - chInfo[index].lastChangeTime;
-      chInfo[index].statusIndex = statusIndex;
-      chInfo[index].severityIndex = severityIndex;
-      /* set up a callback to get the related value and write it out */
-      if (ca_get_callback(DBR_STRING, chInfo[index].relatedChannelID,
-                          RelatedValueEventHandler, (void *)&chInfo[index].usrValue) != ECA_NORMAL) {
-        fprintf(stderr, "error: unable to establish callback for control name %s (related value for %s)\n",
-                chInfo[index].relatedControlName, chInfo[index].controlName);
-        exit(1);
-      }
-#ifdef DEBUG
-      fprintf(stderr, "Callback set up for related value\n");
-#endif
-    } else {
-      LogEventToFile(index, theTime, theTimeWS, Hour, HourIOC,
-                     theTime - chInfo[index].lastChangeTime, statusIndex, severityIndex,
-                     NULL);
-    }
-  } else {
-    chInfo[index].lastSeverity = severityIndex;
-    chInfo[index].lastStatus = statusIndex;
+    LogChannelEvent(index, theTime, theTimeWS, Hour, HourIOC, statusIndex, severityIndex);
   }
+  chInfo[index].lastSeverity = severityIndex;
+  chInfo[index].lastStatus = statusIndex;
 }
 
 void StringEventHandler(struct event_handler_args event) {
   struct dbr_time_string *dbrValue;
   double Hour, theTime, theTimeWS, HourIOC;
   long index;
-  short statusIndex, severityIndex, logEvent;
+  short statusIndex, severityIndex, logEvent, alarmChanged;
   TS_STAMP *tsStamp;
 
-  if (disableLog) {
-    return;
-  }
   Hour = (theTimeWS = getTimeInSecs()) / 3600.0 + HourAdjust;
 
   index = *((long *)event.usr);
@@ -1192,7 +1254,7 @@ void StringEventHandler(struct event_handler_args event) {
   statusIndex = (short)dbrValue->status;
   severityIndex = (short)dbrValue->severity;
   tsStamp = &(dbrValue->stamp);
-  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + EPOCH_OFFSET - timeZoneOffset;
+  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + POSIX_TIME_AT_EPICS_EPOCH;
   HourIOC = theTime / 3600.0 + HourAdjust;
 
 #ifdef DEBUG
@@ -1203,7 +1265,7 @@ void StringEventHandler(struct event_handler_args event) {
           alarmSeverityString[severityIndex], dbrValue->value);
 #endif
   if (!(outputMode & LOGINITIAL)) {
-    if (chInfo[index].lastRow == -2 && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
+    if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
       chInfo[index].lastRow = -1;
       chInfo[index].lastSeverity = severityIndex;
       chInfo[index].lastStatus = statusIndex;
@@ -1215,10 +1277,11 @@ void StringEventHandler(struct event_handler_args event) {
       return;
     }
   }
-  if (chInfo[index].lastRow == -2) {
+  if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents) {
     theTime = theTimeWS;
   }
-  if (chInfo[index].lastRow == -1 && severityIndex == NO_ALARM && chInfo[index].lastSeverity == INVALID_ALARM) {
+  if (chInfo[index].lastRow == -1 && !chInfo[index].waitingEvents && severityIndex == NO_ALARM &&
+      chInfo[index].lastSeverity == INVALID_ALARM) {
     chInfo[index].lastSeverity = severityIndex;
     chInfo[index].lastStatus = statusIndex;
 #ifdef DEBUG
@@ -1226,14 +1289,10 @@ void StringEventHandler(struct event_handler_args event) {
 #endif
     return;
   }
-  if (chInfo[index].logPending && chInfo[index].severityIndex > severityIndex) {
-#ifdef DEBUG
-    fprintf(stderr, "string write pending: event is not being logged.\n");
-#endif
-    return;
-  }
+  alarmChanged = (outputMode & LOGALARMS) &&
+                 (chInfo[index].lastSeverity != severityIndex || chInfo[index].lastStatus != statusIndex);
   /* For string PVs, compare string values instead of numeric tolerance */
-  if ((chInfo[index].lastRow >= 0) &&
+  if ((chInfo[index].lastRow >= 0 || chInfo[index].waitingEvents) && !alarmChanged &&
       strcmp(chInfo[index].stringValue, dbrValue->value) == 0) {
 #ifdef DEBUG
     fprintf(stderr, "string event ignored: no string change\n");
@@ -1255,43 +1314,20 @@ void StringEventHandler(struct event_handler_args event) {
 #endif
     strncpy(chInfo[index].stringValue, dbrValue->value, MAX_STRING_SIZE - 1);
     chInfo[index].stringValue[MAX_STRING_SIZE - 1] = '\0';
-    if (chInfo[index].relatedControlName) {
-      chInfo[index].logPending = 1;
-      chInfo[index].index = index;
-      chInfo[index].theTime = theTime;
-      chInfo[index].theTimeWS = theTimeWS;
-      chInfo[index].Hour = Hour;
-      chInfo[index].HourIOC = HourIOC;
-      chInfo[index].duration = theTime - chInfo[index].lastChangeTime;
-      chInfo[index].statusIndex = statusIndex;
-      chInfo[index].severityIndex = severityIndex;
-      if (ca_get_callback(DBR_STRING, chInfo[index].relatedChannelID,
-                          RelatedValueEventHandler, (void *)&chInfo[index].usrValue) != ECA_NORMAL) {
-        fprintf(stderr, "error: unable to establish callback for control name %s (related value for %s)\n",
-                chInfo[index].relatedControlName, chInfo[index].controlName);
-        exit(1);
-      }
-    } else {
-      LogEventToFile(index, theTime, theTimeWS, Hour, HourIOC,
-                     theTime - chInfo[index].lastChangeTime, statusIndex, severityIndex,
-                     NULL);
-    }
-  } else {
-    chInfo[index].lastSeverity = severityIndex;
-    chInfo[index].lastStatus = statusIndex;
+    LogChannelEvent(index, theTime, theTimeWS, Hour, HourIOC, statusIndex, severityIndex);
   }
+  chInfo[index].lastSeverity = severityIndex;
+  chInfo[index].lastStatus = statusIndex;
 }
 
 void WaveformEventHandler(struct event_handler_args event) {
   struct dbr_time_double *dbrValue;
   double Hour, theTime, theTimeWS, HourIOC;
   long index, j, actualCount;
-  short statusIndex, severityIndex, logEvent;
+  short statusIndex, severityIndex, logEvent, alarmChanged;
   TS_STAMP *tsStamp;
   double *newData;
 
-  if (disableLog)
-    return;
   Hour = (theTimeWS = getTimeInSecs()) / 3600.0 + HourAdjust;
 
   index = *((long *)event.usr);
@@ -1300,7 +1336,7 @@ void WaveformEventHandler(struct event_handler_args event) {
   statusIndex = (short)dbrValue->status;
   severityIndex = (short)dbrValue->severity;
   tsStamp = &(dbrValue->stamp);
-  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + EPOCH_OFFSET - timeZoneOffset;
+  theTime = tsStamp->secPastEpoch + 1e-9 * tsStamp->nsec + POSIX_TIME_AT_EPICS_EPOCH;
   HourIOC = theTime / 3600.0 + HourAdjust;
   newData = &dbrValue->value;
   memcpy(chInfo[index].currentWaveform, newData, actualCount * sizeof(double));
@@ -1312,7 +1348,7 @@ void WaveformEventHandler(struct event_handler_args event) {
 #endif
 
   if (!(outputMode & LOGINITIAL)) {
-    if (chInfo[index].lastRow == -2 && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
+    if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents && (severityIndex == INVALID_ALARM || severityIndex == NO_ALARM)) {
       chInfo[index].lastRow = -1;
       chInfo[index].lastSeverity = severityIndex;
       chInfo[index].lastStatus = statusIndex;
@@ -1320,20 +1356,20 @@ void WaveformEventHandler(struct event_handler_args event) {
       return;
     }
   }
-  if (chInfo[index].lastRow == -2) {
+  if (chInfo[index].lastRow == -2 && !chInfo[index].waitingEvents) {
     theTime = theTimeWS;
   }
-  if (chInfo[index].lastRow == -1 && severityIndex == NO_ALARM && chInfo[index].lastSeverity == INVALID_ALARM) {
+  if (chInfo[index].lastRow == -1 && !chInfo[index].waitingEvents && severityIndex == NO_ALARM &&
+      chInfo[index].lastSeverity == INVALID_ALARM) {
     chInfo[index].lastSeverity = severityIndex;
     chInfo[index].lastStatus = statusIndex;
     return;
   }
-  if (chInfo[index].logPending && chInfo[index].severityIndex > severityIndex) {
-    return;
-  }
+  alarmChanged = (outputMode & LOGALARMS) &&
+                 (chInfo[index].lastSeverity != severityIndex || chInfo[index].lastStatus != statusIndex);
 
   /* No tolerance for waveform PVs -- check for any element change */
-  if (chInfo[index].lastRow >= 0) {
+  if (chInfo[index].lastRow >= 0 && !alarmChanged) {
     short changed = 0;
     for (j = 0; j < actualCount; j++) {
       if (chInfo[index].waveformValues[j] != newData[j]) {
@@ -1363,40 +1399,127 @@ void WaveformEventHandler(struct event_handler_args event) {
   }
 }
 
-void RelatedValueEventHandler(struct event_handler_args event) {
-  long index;
-  index = *((long *)event.usr);
-#ifdef DEBUG
-  fprintf(stderr, "RelatedValueEventHandler called with index %ld\n", index);
-#endif
-  LogEventToFile(index, chInfo[index].theTime, chInfo[index].theTimeWS, chInfo[index].Hour, chInfo[index].HourIOC,
-                 chInfo[index].duration,
-                 chInfo[index].statusIndex, chInfo[index].severityIndex,
-                 (char *)(event.dbr));
-  return;
+/**
+ * @brief Takes an event out of the list of those that wait for their related value.
+ */
+static void removeWaitingEvent(LOG_EVENT *event) {
+  LOG_EVENT **link = &waitingEvents;
+  while (*link && *link != event)
+    link = &(*link)->next;
+  if (*link) {
+    *link = event->next;
+    chInfo[event->index].waitingEvents--;
+  }
 }
 
-void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, double HourIOC, double duration,
-                    short statusIndex, short severityIndex, char *relatedValueString) {
+/**
+ * @brief Logs an event of a scalar PV with the value in chInfo, at once or when its related value arrives.
+ *
+ * Each event waits on its own, so that the next one can come before the answer. If the related value
+ * cannot be read, the event is logged with the reason in its place.
+ */
+static void LogChannelEvent(long index, double theTime, double theTimeWS, double Hour, double HourIOC,
+                            short statusIndex, short severityIndex) {
+  CHANNEL_INFO *info = &chInfo[index];
+  LOG_EVENT event, *waiting, **link;
+  int status;
+
+  event.next = NULL;
+  event.index = index;
+  event.theTime = theTime;
+  event.theTimeWS = theTimeWS;
+  event.Hour = Hour;
+  event.HourIOC = HourIOC;
+  event.statusIndex = statusIndex;
+  event.severityIndex = severityIndex;
+  event.value = info->value;
+  strcpy(event.stringValue, info->stringValue);
+
+  if (!info->relatedControlName) {
+    LogEventToFile(&event, NULL);
+    return;
+  }
+  if (!(waiting = (LOG_EVENT *)malloc(sizeof(*waiting)))) {
+    LogEventToFile(&event, "allocation failure for related value");
+    return;
+  }
+  *waiting = event;
+  for (link = &waitingEvents; *link; link = &(*link)->next)
+    ;
+  *link = waiting;
+  info->waitingEvents++;
+  /* set up a callback to get the related value and write it out */
+  if ((status = ca_get_callback(DBR_STRING, info->relatedChannelID, RelatedValueEventHandler,
+                                (void *)waiting)) != ECA_NORMAL) {
+    removeWaitingEvent(waiting);
+    free(waiting);
+    LogEventToFile(&event, ca_message(status));
+  }
+}
+
+/**
+ * @brief Channel Access callback with the related value of an event.
+ */
+void RelatedValueEventHandler(struct event_handler_args args) {
+  LOG_EVENT *event = (LOG_EVENT *)args.usr;
+
+  lockLog();
+  /* When the log is closed, the events that waited are gone. */
+  if (logState != LOG_CLOSED) {
+#ifdef DEBUG
+    fprintf(stderr, "RelatedValueEventHandler called with index %ld\n", event->index);
+#endif
+    removeWaitingEvent(event);
+    LogEventToFile(event, args.status == ECA_NORMAL && args.dbr ? (const char *)args.dbr : ca_message(args.status));
+    free(event);
+  }
+  unlockLog();
+}
+
+/**
+ * @brief Channel Access callback for all PVs of the input file.
+ */
+static void MonitorEventHandler(struct event_handler_args event) {
+  CHANNEL_INFO *info = &chInfo[*((long *)event.usr)];
+
+  lockLog();
+  if (logState == LOG_OPEN && event.status == ECA_NORMAL && event.dbr) {
+    if (info->isArray)
+      WaveformEventHandler(event);
+    else if (info->isString)
+      StringEventHandler(event);
+    else
+      EventHandler(event);
+  }
+  unlockLog();
+}
+
+/**
+ * @brief Adds an event of a scalar PV to the output file. The log must be locked.
+ *
+ * @param relatedValueString Related value of the event, or NULL if the PV has none.
+ */
+void LogEventToFile(const LOG_EVENT *event, const char *relatedValueString) {
+  long index = event->index;
   eventOccurred = 1;
   while (logDataset.n_rows_allocated <= logDataset.n_rows) {
     if (!SDDS_LengthenTable(&logDataset, 30)) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-      exit(1);
+      stopLog();
+      return;
     }
   }
   if (!sddslogger) {
     if ((outputMode & TIMEOFDAY &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
-                            iHour, (float)Hour,
-                            iHourIOC, (float)HourIOC, -1)) ||
+                            iHour, (float)event->Hour,
+                            iHourIOC, (float)event->HourIOC, -1)) ||
         !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
                            iPreviousRow, chInfo[index].lastRow,
-                           iValue, chInfo[index].value,
-                           iTime, theTime, iTimeWS, theTimeWS, -1) ||
+                           iValue, event->value,
+                           iTime, event->theTime, iTimeWS, event->theTimeWS, -1) ||
         (outputMode & DURATIONS &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
-                            iDuration, (float)(theTime - chInfo[index].lastChangeTime), -1)) ||
+                            iDuration, (float)(event->theTime - chInfo[index].lastChangeTime), -1)) ||
         (outputMode & RELATEDVALUES &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
                             iRelatedValueString, relatedValueString, -1)) ||
@@ -1406,8 +1529,8 @@ void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, d
                             -1)) ||
         (!(outputMode & NOINDICES) && (outputMode & LOGALARMS) &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
-                            iAlarmStatusIndex, statusIndex,
-                            iAlarmSeverityIndex, severityIndex,
+                            iAlarmStatusIndex, event->statusIndex,
+                            iAlarmSeverityIndex, event->severityIndex,
                             -1)) ||
         (outputMode & EXPLICIT &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
@@ -1415,8 +1538,8 @@ void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, d
                             -1)) ||
         (outputMode & EXPLICIT && (outputMode & LOGALARMS) &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
-                            iAlarmStatus, alarmStatusString[statusIndex],
-                            iAlarmSeverity, alarmSeverityString[severityIndex],
+                            iAlarmStatus, alarmStatusString[event->statusIndex],
+                            iAlarmSeverity, alarmSeverityString[event->severityIndex],
                             -1)) ||
         (outputMode & EXPLICIT && outputMode & DESCRIPTIONS &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
@@ -1426,51 +1549,45 @@ void LogEventToFile(long index, double theTime, double theTimeWS, double Hour, d
                             iRelatedName, chInfo[index].relatedControlName, -1)) ||
         (iStringValue >= 0 &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
-                            iStringValue, chInfo[index].isString ? chInfo[index].stringValue : "", -1)) ||
+                            iStringValue, chInfo[index].isString ? event->stringValue : "", -1)) ||
         (iWaveformIndex >= 0 &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
                             iWaveformIndex, (int32_t)-1,
                             iWaveformLength, (int32_t)0, -1))) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-      exit(1);
+      stopLog();
+      return;
     }
   } else {
     long i;
     /* Column indices come from SetupSDDSLoggerFile, so appended files need not
      * use the column order of a newly created file. */
-    if ((theTime == lastLogTime) && (theTimeWS == lastLogTimeWS)) {
+    if ((event->theTime == lastLogTime) && (event->theTimeWS == lastLogTimeWS)) {
       logfileRow--;
     } else {
-      lastLogTime = theTime;
-      lastLogTimeWS = theTimeWS;
-      if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)iTime, theTime, -1)) {
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-        exit(1);
-      }
-      if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)iTimeWS, theTimeWS, -1)) {
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-        exit(1);
+      lastLogTime = event->theTime;
+      lastLogTimeWS = event->theTimeWS;
+      if (!SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
+                             (int32_t)iTime, event->theTime, (int32_t)iTimeWS, event->theTimeWS, -1)) {
+        stopLog();
+        return;
       }
     }
     /* The row has the value that is logged, and the latest value of every other PV. */
     for (i = 0; i < controlNames; i++) {
       if (!(chInfo[i].isString
               ? SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn,
-                                  i == index ? chInfo[i].stringValue : chInfo[i].currentString, -1)
+                                  i == index ? event->stringValue : chInfo[i].currentString, -1)
               : SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow, (int32_t)chInfo[i].sddsColumn,
-                                  i == index ? chInfo[i].value : chInfo[i].currentValue, -1))) {
-        SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-        exit(1);
+                                  i == index ? event->value : chInfo[i].currentValue, -1))) {
+        stopLog();
+        return;
       }
     }
   }
-  chInfo[index].lastChangeTime = theTime;
-  chInfo[index].lastChangeTimeWS = theTimeWS;
+  chInfo[index].lastChangeTime = event->theTime;
+  chInfo[index].lastChangeTimeWS = event->theTimeWS;
   chInfo[index].lastRow = logfileRow;
-  chInfo[index].lastSeverity = severityIndex;
-  chInfo[index].lastStatus = statusIndex;
   logfileRow++;
-  chInfo[index].logPending = 0;
 }
 
 void LogWaveformEventToFile(long index, long actualCount, double theTime, double theTimeWS, double Hour, double HourIOC, double duration,
@@ -1479,8 +1596,8 @@ void LogWaveformEventToFile(long index, long actualCount, double theTime, double
   eventOccurred = 1;
   while (logDataset.n_rows_allocated <= logDataset.n_rows + actualCount) {
     if (!SDDS_LengthenTable(&logDataset, actualCount + 30)) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-      exit(1);
+      stopLog();
+      return;
     }
   }
   for (j = 0; j < actualCount; j++) {
@@ -1524,8 +1641,8 @@ void LogWaveformEventToFile(long index, long actualCount, double theTime, double
         (iStringValue >= 0 &&
          !SDDS_SetRowValues(&logDataset, SDDS_PASS_BY_VALUE | SDDS_SET_BY_INDEX, logfileRow,
                             iStringValue, "", -1))) {
-      SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
-      exit(1);
+      stopLog();
+      return;
     }
     logfileRow++;
   }
@@ -1534,7 +1651,6 @@ void LogWaveformEventToFile(long index, long actualCount, double theTime, double
   chInfo[index].lastRow = logfileRow - actualCount;
   chInfo[index].lastSeverity = severityIndex;
   chInfo[index].lastStatus = statusIndex;
-  chInfo[index].logPending = 0;
 }
 
 /**
@@ -1587,6 +1703,7 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
   for (i = 0; i < cNames; i++) {
     chInfo[i].lastRow = -2;      /* indicates no data logged yet for this channel */
     chInfo[i].lastSeverity = -1; /* invalid severity code--indicates no callbacks yet for this channel */
+    chInfo[i].lastStatus = -1;
     chInfo[i].value = chInfo[i].currentValue = 0.0;
     /* Use ExpectNumeric hint from input file if available */
     if (expectNumeric)
@@ -1623,7 +1740,7 @@ long InitiateConnections(char **cName, char **relatedName, char **description, l
       chInfo[i].tolerance = toleranceMinLimit;
     chInfo[i].usrValue = i;
     chInfo[i].lastChangeTime = getTimeInSecs(); /* will be used if channel connection times out */
-    chInfo[i].logPending = 0;
+    chInfo[i].waitingEvents = 0;
   }
   for (i = 0; i < cNames; i++) {
     if (ca_search(cName[i], &chInfo[i].channelID) != ECA_NORMAL) {
@@ -1705,21 +1822,21 @@ long SetupEventCallbacks(void) {
   long i;
   for (i = 0; i < controlNames; i++) {
     if (chInfo[i].isArray) {
-      if (ca_add_masked_array_event(DBR_TIME_DOUBLE, chInfo[i].elementCount, chInfo[i].channelID, WaveformEventHandler,
+      if (ca_add_masked_array_event(DBR_TIME_DOUBLE, chInfo[i].elementCount, chInfo[i].channelID, MonitorEventHandler,
                                     (void *)&chInfo[i].usrValue, (ca_real)0, (ca_real)0, (ca_real)0,
                                     NULL, DBE_VALUE | DBE_ALARM) != ECA_NORMAL) {
         fprintf(stderr, "error: unable to setup waveform callback for control name %s\n", chInfo[i].controlName);
         return (0);
       }
     } else if (chInfo[i].isString) {
-      if (ca_add_masked_array_event(DBR_TIME_STRING, 1, chInfo[i].channelID, StringEventHandler,
+      if (ca_add_masked_array_event(DBR_TIME_STRING, 1, chInfo[i].channelID, MonitorEventHandler,
                                     (void *)&chInfo[i].usrValue, (ca_real)0, (ca_real)0, (ca_real)0,
                                     NULL, DBE_VALUE | DBE_ALARM) != ECA_NORMAL) {
         fprintf(stderr, "error: unable to setup string callback for control name %s\n", chInfo[i].controlName);
         return (0);
       }
     } else {
-      if (ca_add_masked_array_event(DBR_TIME_DOUBLE, 1, chInfo[i].channelID, EventHandler,
+      if (ca_add_masked_array_event(DBR_TIME_DOUBLE, 1, chInfo[i].channelID, MonitorEventHandler,
                                     (void *)&chInfo[i].usrValue, (ca_real)0, (ca_real)0, (ca_real)0,
                                     NULL, DBE_VALUE | DBE_ALARM) != ECA_NORMAL) {
         fprintf(stderr, "error: unable to setup alarm callback for control name %s\n", chInfo[i].controlName);
@@ -2530,6 +2647,11 @@ void sigint_interrupt_handler(int sig) {
 
 void rc_interrupt_handler(void) {
   int ca = 1;
+
+  /* ca_task_exit() waits for the callbacks, so none may wait for a lock that this thread has */
+  logState = LOG_CLOSED;
+  if (logMutexOwner && logMutexOwner == epicsThreadGetIdSelf())
+    unlockLog();
 #ifndef EPICS313
   if (ca_current_context() == NULL)
     ca = 0;

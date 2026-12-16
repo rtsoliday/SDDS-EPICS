@@ -6,6 +6,7 @@
 #include <pv/convert.h>
 #include "pv/pvData.h"
 
+#include "pvaSDDS.h"
 #include "mdb.h"
 #include "SDDS.h"
 #include "scan.h"
@@ -39,13 +40,44 @@ static char *USAGE = (char *)"sddslogTurnByTurnDAQ <outputfile> \n\
 [-pendIOtime=<value>] [-verbose]\n\n\
 It connects to tbt_data over the EPICS7 PVA network and stores the data in an sdds file.\n";
 
+/**
+ * @brief Read all fields of the PV once.
+ *
+ * pvaClient would wait forever for an answer that was lost together with the connection.
+ *
+ * @param channel The connected channel.
+ * @param clientGet The get of the previous reading, or an empty pointer. A get that was interrupted is replaced.
+ * @param answers The answers to clientGet.
+ * @param limit Time limit in seconds.
+ * @return The values, or an empty pointer if the PV did not answer.
+ */
+static epics::pvData::PVStructurePtr readTurns(const epics::pvaClient::PvaClientChannelPtr &channel,
+                                               epics::pvaClient::PvaClientGetPtr &clientGet, PVAAnswersPtr &answers, double limit) {
+  epicsUInt64 start = epicsMonotonicGet();
+  try {
+    if (!clientGet || answers->wasInterrupted()) {
+      clientGet = channel->createGet("field()");
+      answers.reset(new PVAAnswers(channel));
+      clientGet->setRequester(answers);
+      answers->issueConnect(*clientGet);
+      if (!answers->wait(start, limit) || !answers->getStatus().isSuccess())
+        return epics::pvData::PVStructurePtr();
+    }
+    answers->issue(*clientGet, &epics::pvaClient::PvaClientGet::issueGet);
+    if (answers->wait(start, limit) && answers->getStatus().isSuccess())
+      return answers->getStructure();
+  } catch (std::exception &e) {
+    std::cerr << "exception " << e.what() << std::endl;
+  }
+  return epics::pvData::PVStructurePtr();
+}
+
 int main(int argc, char *argv[]) {
   epics::pvaClient::PvaClientPtr pvaClientPtr;
   epics::pvaClient::PvaClientChannelPtr PvaClientChannelPtr;
   epics::pvaClient::PvaClientGetPtr PvaClientGetPtr;
-  epics::pvaClient::PvaClientGetDataPtr PvaClientGetDataPtr;
+  PVAAnswersPtr answers;
   epics::pvData::PVFieldPtrArray PVFieldPtrArray;
-  epics::pvData::Status status;
   epics::pvData::PVStructurePtr pvStructurePtr;
   epics::pvData::Type type;
   long Nsteps = 0, step;
@@ -157,7 +189,10 @@ int main(int argc, char *argv[]) {
   }
   pvaClientPtr = epics::pvaClient::PvaClient::get("pva");
   try {
-    PvaClientChannelPtr = pvaClientPtr->channel("S-DAQTBT:TurnsOnSrInjection", "pva", pendIOtime);
+    //PvaClient::channel() would keep the channel until the libraries are unloaded. On Windows, the
+    //threads of the libraries have ended before that, and the program would wait for them forever.
+    PvaClientChannelPtr = pvaClientPtr->createChannel("S-DAQTBT:TurnsOnSrInjection", "pva");
+    PvaClientChannelPtr->connect(pendIOtime);
   } catch (std::exception &e) {
     std::cerr << "exception " << e.what() << std::endl;
     return (1);
@@ -168,17 +203,13 @@ int main(int argc, char *argv[]) {
   if (verbose) {
     fprintf(stdout, "Getting tbt_data values for step 1\n");
   }
-  PvaClientGetPtr = PvaClientChannelPtr->createGet("field()");
-  PvaClientGetPtr->issueGet();
-  status = PvaClientGetPtr->waitGet();
-  if (!status.isSuccess()) {
+  pvStructurePtr = readTurns(PvaClientChannelPtr, PvaClientGetPtr, answers, GetAnswerTimeLimit(pendIOtime));
+  if (!pvStructurePtr) {
     fprintf(stderr, "Some PVs did not respond to a \"get\" request\n");
     return (1);
   }
 
   //Extract Data
-  PvaClientGetDataPtr = PvaClientGetPtr->getData();
-  pvStructurePtr = PvaClientGetDataPtr->getPVStructure();
   PVFieldPtrArray = pvStructurePtr->getPVFields();
   fieldCount = pvStructurePtr->getStructure()->getNumberFields();
 
@@ -430,17 +461,13 @@ int main(int argc, char *argv[]) {
       if (verbose) {
         fprintf(stdout, "Getting tbt_data values for step %ld\n", step);
       }
-      //PvaClientGetPtr = PvaClientChannelPtr->createGet("field()");
-      PvaClientGetPtr->issueGet();
-      status = PvaClientGetPtr->waitGet();
-      if (!status.isSuccess()) {
+      pvStructurePtr = readTurns(PvaClientChannelPtr, PvaClientGetPtr, answers, GetAnswerTimeLimit(pendIOtime));
+      if (!pvStructurePtr) {
         fprintf(stderr, "Some PVs did not respond to a \"get\" request\n");
         return (1);
       }
 
       //Extract Data
-      PvaClientGetDataPtr = PvaClientGetPtr->getData();
-      pvStructurePtr = PvaClientGetDataPtr->getPVStructure();
       PVFieldPtrArray = pvStructurePtr->getPVFields();
       if (fieldCount != pvStructurePtr->getStructure()->getNumberFields()) {
         fprintf(stderr, "The number of fields changed\n");

@@ -108,7 +108,7 @@ The output file contains parameters, arrays, and columns.
     \item {\tt AlarmStatusIndex} --- Optional
     \item {\tt AlarmSeverityIndex} --- Optional
     \item {\tt Duration} --- Optional
-    \item {\tt RelatedValueString} --- Optional
+    \item {\tt RelatedValueString} --- Optional. Value of the related process variable. If it could not be read, the column has the reason, for example a timeout.
     \item {\tt ControlName} --- Optional
     \item {\tt AlarmStatus} --- Optional
     \item {\tt AlarmSeverity} --- Optional
@@ -138,7 +138,7 @@ The output file contains parameters, arrays, and columns.
   \item {\tt -inhibitPV=name=<name>[,pendIOTime=<seconds>][,waitTime=<seconds>]} --- Checks this PV before starting and during collection. A nonzero value stops collection. The logger writes any buffered events before closing the output file and reports a failure if it cannot finish the file.
   \item {\tt -includeTimeOfDay} --- Includes time-of-day information in the output.
   \item {\tt -logInitialValues} --- Logs the initial value of each process variable.
-  \item {\tt -logAlarms} --- Logs alarm events even if the value doesn't change.
+  \item {\tt -logAlarms} --- Logs alarm events even if the value doesn't change. An alarm event is a change of the alarm status or severity, or the change that {\tt -requireChange} selects.
   \item {\tt -watchInput} --- Watches the input file and exits if it changes or is removed.
   \item {\tt -runControlPV=string=<string>,pingTimeout=<value>} --- Specifies a run control PV name and optional ping timeout.
   \item {\tt -runControlDescription=string=<string>} --- Specifies a run control PV description record.

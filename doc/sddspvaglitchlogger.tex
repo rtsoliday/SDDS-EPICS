@@ -67,7 +67,7 @@ usage: sddspvaglitchlogger <input> <outputDirectory>|<outputRootname>
   \item {\tt -delay=<steps>} --- delay reading after a trigger.
   \item {\tt -holdoffTime=<seconds>} --- wait time after a trigger before enabling new triggers.
   \item {\tt -autoHoldoff} --- set holdoff time based on post-trigger samples.
-  \item {\tt -pendIOtime=<value>} --- maximum time to wait for PV replies.
+  \item {\tt -pendIOtime=<value>} --- maximum time to wait for PV replies. PVs that are read with PVAccess have at least 5~s to answer once they are connected.
   \item {\tt -inhibitPV=name=<name>[,pendIOTime=<seconds>][,waitTime=<seconds>]} --- inhibit logging when this PV is nonzero.
   \item {\tt -conditions=<file>,{allMustPass|oneMustPass}} --- require limits to be satisfied before logging.
   \item {\tt -triggerFile=<file>} --- read trigger definitions from a separate SDDS file.

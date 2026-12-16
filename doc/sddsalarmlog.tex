@@ -84,6 +84,12 @@ This column is created with option {\tt -durations}:
     \item {\tt Duration} --- String column for the duration of the previous alarm state.
   \end{itemize}
 
+This column is created if the input file has the column {\tt RelatedControlName}:
+  \begin{itemize}
+    \item {\tt RelatedValueString} --- String column for the value of the related process variable.
+        If it could not be read, the column has the reason, for example a timeout.
+  \end{itemize}
+
 These arrays are created by default except when the option {\tt -explicit=only} is specified:
   \begin{itemize}
     \item {\tt ControlNameString} --- String colunm of all process variables to be monitored.

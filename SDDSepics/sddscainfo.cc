@@ -53,6 +53,7 @@
 #include "SDDS.h"
 #include "sddsInput.h"
 #include "SDDSepics.h"
+#include "pvaThreadSleep.h"
 #include "pvaSDDS.h"
 
 //#include "../modules/pvAccess/src/ca/caChannel.h"
@@ -129,19 +130,6 @@ int GetPVinfo(PVA_OVERALL *pva_pva, PVA_OVERALL *pva_ca, PROG_DATA *prog_data);
 int WriteOutput(PROG_DATA *prog_data);
 void FreeMemory(PROG_DATA *prog_data);
 long pvaThreadSleep(long double seconds);
-
-#if defined(_WIN32)
-#  include <thread>
-#  include <chrono>
-int nanosleep(const struct timespec *req, struct timespec *rem) {
-  long double ldSeconds;
-  long mSeconds;
-  ldSeconds = req->tv_sec + req->tv_nsec;
-  mSeconds = ldSeconds / 1000000;
-  std::this_thread::sleep_for(std::chrono::microseconds(mSeconds));
-  return (0);
-}
-#endif
 
 int main(int argc, char **argv) {
   PVA_OVERALL pva{}, pva_ca{};

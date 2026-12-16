@@ -187,7 +187,7 @@ Many time-related parameters are defined in the output file:
   \item {\tt -slowData} --- Specifies an sddsmonitor-type input file giving the names of PVs to be
                 acquired at a "slow" rate, i.e., without synchronization.  Data for these PVs
                 are interpolated linearly to get values at each time sample of the synchronous
-                data.
+                data.  All values of a PV that gave no value are NaN, and a warning is printed.
   \item {\tt -waveformData} --- Specifies an sddswmonitor-type input file giving the names of waveform PVs to
                 be synchronously logged.  If this option is given, the output file is changed
                 so that waveform data is stored in columns while scalar data is stored in

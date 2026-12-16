@@ -19,9 +19,8 @@
 
 #include "pv/pvData.h"
 
-/** Resolve an NTMultiChannel value, accepting direct arrays and nested unions. */
-static inline epics::pvData::PVScalarArrayPtr waveformArrayPVA(epics::pvData::PVUnionPtr value, const char *name) {
-  epics::pvData::PVFieldPtr field = value ? value->get() : epics::pvData::PVFieldPtr();
+/** Resolve the value field of a PV, accepting direct arrays and nested unions. */
+static inline epics::pvData::PVScalarArrayPtr waveformArrayPVA(epics::pvData::PVFieldPtr field, const char *name) {
   while (field && field->getField()->getType() == epics::pvData::union_)
     field = std::tr1::static_pointer_cast<epics::pvData::PVUnion>(field)->get();
   if (!field || field->getField()->getType() != epics::pvData::scalarArray) {

@@ -35,7 +35,8 @@ usage: cavput [-list=<string>[=<value>][,<string>[=<value>]...]]
   \item {\tt -range} --- Generate PV names from a range. \newline
     For example, \verb+-list=Q -range=begin=1,end=4,format=%02d -list=:Set=0+ \newline
     creates \verb+Q01:Set+ through \verb+Q04:Set+ with value \verb+0+.
-  \item {\tt -pendIoTime} --- Maximum time to wait for connections and return values (default 1.0~s).
+  \item {\tt -pendIoTime} --- Maximum time to wait for connections and return values (default 1.0~s). PVs that are read with PVAccess have at least 5~s to answer once they are connected.
+    There is no limit for the answer to a new value while the PV stays connected with PVAccess.
   \item {\tt -dryRun} --- Show PV names and values without sending to IOCs.
   \item {\tt -deltaMode} --- Treat values as deltas from current PV values; optional factor.
   \item {\tt -ramp} --- Ramp to the value in steps with an optional pause.

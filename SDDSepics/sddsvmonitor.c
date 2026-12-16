@@ -360,6 +360,7 @@ int main(int argc, char **argv) {
   double TimeInterval, ElapsedTime, EpochTime, StartDay, StartHour, TimeOfDay, DayOfMonth;
   double TotalTime, StartTime, StartJulianDay, StartYear, StartMonth, timeNow, RunStartTime, RunTime;
   long Step, NStep, verbose, singleShot, firstPage;
+  long skipPage, haveLastValues;
   long stepsSet, totalTimeSet;
   long outputPreviouslyExists = 0, append, erase, recover;
   char *precision_string;
@@ -896,7 +897,9 @@ int main(int argc, char **argv) {
   }
 
   timeToRead = 0;
+  haveLastValues = 0;
   for (Step = 0; Step < NStep; Step++) {
+    skipPage = 0;
     if (singleShot) {
       if (singleShot != SS_NOPROMPT) {
         fputs("Type <cr> to read, q to quit:\n", singleShot == SS_STDOUTPROMPT ? stdout : stderr);
@@ -929,7 +932,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
       }
       if (!Step) {
-        if ((timeToWait = TimeInterval - timeToRead) < 0)
+        if ((timeToWait = TimeInterval - (getTimeInSecs() - timeToRead)) < 0)
           timeToWait = 0;
         if (timeToWait > 0) {
           /* Wait inside ca_pend_event so the CA library does not disconnect us if we wait too long */
@@ -942,6 +945,8 @@ int main(int argc, char **argv) {
       if (CondMode & RETAKE_STEP)
         Step--;
       timeToRead = getTimeInSecs() - timeToRead;
+      if (enforceTimeLimit && getTimeInSecs() - RunStartTime > TotalTime)
+        break;
       continue;
     }
     if ((CAerrors = ReadScalarValues(readbackName, NULL, NULL, doubleValue, readbackNames, readbackCHID, pendIOtime)) != 0) {
@@ -949,14 +954,15 @@ int main(int argc, char **argv) {
       case ONCAERROR_USEZERO:
         break;
       case ONCAERROR_SKIPPAGE:
-        continue;
+        skipPage = 1;
+        break;
       case ONCAERROR_EXIT:
         fprintf(stderr, "%ld errors reading vector of values--aborting\n", CAerrors);
         exit(1);
         break;
       }
     }
-    if (scalarPV) {
+    if (scalarPV && !skipPage) {
       long scalarErrors = ReadScalarValues(scalarPV, readMessage, scalarFactor,
                                            scalarData, scalars, scalarCHID, pendIOtime);
       if (scalarErrors < 0)
@@ -967,14 +973,21 @@ int main(int argc, char **argv) {
         case ONCAERROR_USEZERO:
           break;
         case ONCAERROR_SKIPPAGE:
-          continue;
+          skipPage = 1;
+          break;
         case ONCAERROR_EXIT:
           fprintf(stderr, "%ld errors reading scalar values--aborting\n", scalarErrors);
           exit(1);
           break;
         }
     }
-    if (Step) {
+    if (skipPage) {
+      timeToRead = getTimeInSecs() - timeToRead;
+      if (enforceTimeLimit && getTimeInSecs() - RunStartTime > TotalTime)
+        break;
+      continue;
+    }
+    if (haveLastValues) {
       differences = doubleArrayDifferences(doubleValue, lastDoubleValue, readbackNames);
       if ((!logDuplicates && !differences) ||
           (logDuplicates && differences < dupCountThreshold)) {
@@ -983,10 +996,13 @@ int main(int argc, char **argv) {
           fflush(stdout);
         }
         timeToRead = getTimeInSecs() - timeToRead;
+        if (enforceTimeLimit && getTimeInSecs() - RunStartTime > TotalTime)
+          break;
         continue;
       }
     }
     copyDoubleArray(lastDoubleValue, doubleValue, readbackNames);
+    haveLastValues = 1;
     ElapsedTime = (timeNow = getTimeInSecs()) - StartTime;
     RunTime = getTimeInSecs() - RunStartTime;
     if (enforceTimeLimit && RunTime > TotalTime) {

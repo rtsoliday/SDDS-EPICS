@@ -25,8 +25,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
+
+#include <epicsEvent.h>
+#include <epicsGuard.h>
+#include <epicsMutex.h>
+#include <epicsTime.h>
 
 #include "pv/pvaClient.h"
 #include "pv/pvaClientMultiChannel.h"
@@ -157,6 +163,137 @@ public:
   }
 };
 
+/*
+  Answers to the requests of one PVAccess get or put
+
+  If a connection ends, pvAccess drops the requests that are under way, and it does not report
+  that. The wait functions of pvaClient have no time limit, so they could wait forever.
+  pvaClient passes each answer to this object too, and wait() also returns when no answer can
+  come any more. The get or put must be replaced then, because it still waits for its answer.
+  It must also be replaced if wasInterrupted() is true: pvAccess has connected it again, and
+  pvaClient has replaced its data, so a put would no longer have its new value.
+
+  The "ca" provider must not be used with this. Channel Access reports dropped requests by
+  itself, and it still uses the object of a get that was given up.
+*/
+class PVAAnswers : public epics::pvaClient::PvaClientGetRequester,
+                   public epics::pvaClient::PvaClientPutRequester {
+public:
+  explicit PVAAnswers(const epics::pvaClient::PvaClientChannelPtr &channel) : channel(channel), connecting(false), answered(false), interrupted(false) {
+  }
+
+  //The first request of a get or put connects it. pvAccess repeats this one after each interruption.
+  template <class Request>
+  void issueConnect(Request &request) {
+    connecting = true;
+    request.issueConnect();
+  }
+  //Does nothing after an interruption, and wait() returns false then
+  template <class Request>
+  void issue(Request &request, void (Request::*function)()) {
+    {
+      epicsGuard<epicsMutex> guard(mutex);
+      connecting = false;
+      answered = false;
+      if (interrupted)
+        return;
+    }
+    (request.*function)();
+  }
+
+  //Returns false if there is no answer, and none can come, or if limit seconds have passed since start. 0 is no limit.
+  bool wait(epicsUInt64 start, double limit) {
+    while (true) {
+      bool possible = channel->getChannel()->isConnected() &&
+                      (limit <= 0 || (epicsMonotonicGet() - start) * 1e-9 < limit);
+      {
+        epicsGuard<epicsMutex> guard(mutex);
+        if (answered || interrupted || !possible)
+          return answered;
+      }
+      event.wait(0.05);
+    }
+  }
+  epics::pvData::Status getStatus() {
+    epicsGuard<epicsMutex> guard(mutex);
+    return status;
+  }
+  //The values of the last answer to a get
+  epics::pvData::PVStructurePtr getStructure() {
+    epicsGuard<epicsMutex> guard(mutex);
+    return structure;
+  }
+  bool wasInterrupted() {
+    epicsGuard<epicsMutex> guard(mutex);
+    return interrupted;
+  }
+
+  virtual void channelGetConnect(const epics::pvData::Status &status, epics::pvaClient::PvaClientGetPtr const &clientGet) {
+    connectDone(status);
+  }
+  virtual void channelPutConnect(const epics::pvData::Status &status, epics::pvaClient::PvaClientPutPtr const &clientPut) {
+    connectDone(status);
+  }
+  virtual void getDone(const epics::pvData::Status &status, epics::pvaClient::PvaClientGetPtr const &clientGet) {
+    epics::pvData::PVStructurePtr newStructure;
+    if (status.isSuccess()) {
+      //Later, the data could be gone: pvaClient replaces them after an interruption
+      try {
+        newStructure = clientGet->getData()->getPVStructure();
+      } catch (std::exception &) {
+      }
+    }
+    requestDone(status, newStructure);
+  }
+  virtual void getDone(const epics::pvData::Status &status, epics::pvaClient::PvaClientPutPtr const &clientPut) {
+    requestDone(status, epics::pvData::PVStructurePtr());
+  }
+  virtual void putDone(const epics::pvData::Status &status, epics::pvaClient::PvaClientPutPtr const &clientPut) {
+    requestDone(status, epics::pvData::PVStructurePtr());
+  }
+
+private:
+  void connectDone(const epics::pvData::Status &newStatus) {
+    {
+      epicsGuard<epicsMutex> guard(mutex);
+      if (connecting && !answered) {
+        answered = true;
+        status = newStatus;
+      } else {
+        interrupted = true;
+      }
+    }
+    event.signal();
+  }
+  void requestDone(const epics::pvData::Status &newStatus, const epics::pvData::PVStructurePtr &newStructure) {
+    {
+      epicsGuard<epicsMutex> guard(mutex);
+      if (connecting || interrupted)
+        return;
+      answered = true;
+      status = newStatus;
+      structure = newStructure;
+    }
+    event.signal();
+  }
+
+  epics::pvaClient::PvaClientChannelPtr channel;
+  epicsMutex mutex;
+  epicsEvent event;
+  bool connecting, answered, interrupted;
+  epics::pvData::Status status;
+  epics::pvData::PVStructurePtr structure;
+};
+typedef std::tr1::shared_ptr<PVAAnswers> PVAAnswersPtr;
+
+/*
+  The time limit in seconds for PVs that are connected already. This is longer than a short limit of
+  the user, which is mostly meant for PVs that can't be found, and only matters for slow servers.
+*/
+inline double GetAnswerTimeLimit(double pendIOTime) {
+  return pendIOTime > 5 ? pendIOTime : 5;
+}
+
 typedef struct
 {
   double *values;
@@ -196,12 +333,16 @@ typedef struct
   epics::pvaClient::PvaClientPtr pvaClientPtr;
   std::vector<epics::pvaClient::PvaClientMultiChannelPtr> pvaClientMultiChannelPtr;
   epics::pvaClient::PvaClientChannelArray pvaClientChannelArray;
+  std::map<std::string, epics::pvaClient::PvaClientChannelPtr> nelmChannels; //NELM fields of empty arrays, by name
   std::vector<long> pvaClientGetOwner;
   std::vector<std::string> pvaClientGetRequest;
   int numMultiChannels;
   std::vector<epics::pvaClient::PvaClientGetPtr> pvaClientGetPtr;
   std::vector<epics::pvaClient::PvaClientPutPtr> pvaClientPutPtr;
   std::vector<epics::pvaClient::PvaClientMonitorPtr> pvaClientMonitorPtr;
+  std::vector<PVAAnswersPtr> pvaGetAnswers; //only for the "pva" provider
+  std::vector<PVAAnswersPtr> pvaPutAnswers; //only for the "pva" provider
+  std::vector<epics::pvData::PVStructurePtr> pvaReadStructure; //values of the last successful reading
 
   epics::pvData::shared_vector<const std::string> pvaChannelNames;
   epics::pvData::shared_vector<const std::string> pvaChannelNamesTop;
@@ -221,7 +362,7 @@ typedef struct
   long numPVs, prevNumPVs, numInternalPVs, prevNumInternalPVs, numNotConnected;
   PVA_DATA_ALL_READINGS *pvaData;
   bool limitGetReadings;
-  double pendIOTime; //Time limit in seconds for answers to puts, set by ConnectPVA
+  double pendIOTime; //Time limit in seconds for answers, set by ConnectPVA. Readings wait for 5 s at least.
 } PVA_OVERALL;
 
 void allocPVA(PVA_OVERALL *pva, long PVs);

@@ -166,6 +166,56 @@ Advanced Photon Source.
   below the requested range.
 - `sddsexperiment` and `sddsvexperiment` end each ramp exactly at its target.
   Previously rounding errors remained, and an integer PV could end one too low.
+- [`cavput`](doc/cavput.tex), [`cavget`](doc/cavget.tex) and
+  [`sddspvasaverestore`](doc/sddspvasaverestore.tex) end normally on Windows when
+  they use Channel Access with a waveform PV that is empty. Previously they did
+  their work and then never ended.
+- [`sddssynchlog`](doc/sddssynchlog.tex) writes the requested number of samples.
+  Previously it could stop without any data if more had arrived. `-slowData` PVs
+  are recorded during the whole run, also when they change less often than the
+  synchronous PVs, and keep their last value from one step to the next.
+- [`sddslogonchange`](doc/sddslogonchange.tex) `-logAlarms` logs a new alarm
+  status or severity when the value stays the same, as the manual says. It and
+  [`sddsalarmlog`](doc/sddsalarmlog.tex) no longer drop an event if its related
+  value cannot be read: `RelatedValueString` then has the reason. Several events
+  of a PV can wait for their related values at the same time.
+- `sddslogonchange` no longer mixes new rows with those being written to the
+  file, and keeps events that arrive while it starts a new daily file.
+- `sddslogonchange`, `sddsalarmlog` and `sddssynchlog` write correct IOC times in
+  every time zone. They were correct only in the US Central time zone.
+- [`sddsvmonitor`](doc/sddsvmonitor.tex) with `-onCAerror=skipPage` waits for
+  `-interval` after a step that was skipped. Previously it used up all remaining
+  steps at once and ended, so nothing was logged when the IOC came back.
+- [`sddsmonitor`](doc/sddsmonitor.tex) `-glitch` with `fraction` works if the
+  baseline is negative.
+- On Windows, [`sddspvaglitchlogger`](doc/sddspvaglitchlogger.tex),
+  [`sddspermissive`](doc/sddspermissive.tex) and
+  [`sddscainfo`](doc/sddscainfo.tex) wait for the requested time. Whole seconds
+  were ignored.
+- [`sddsoptimize`](doc/sddsoptimize.tex) returns the PVs to the best values that
+  it measured if it ends early, for example because of failed tests, a Channel
+  Access error or a run control abort. If it has measured nothing, it returns
+  them to the values from before the run. Previously the last trial values
+  remained. With `-varScript`, `-1dscan` and interrupted runs now also end with
+  a call of the script with the best values.
+- On Windows, [`sddscontrollaw`](doc/sddscontrollaw.tex) and
+  [`sddspvacontrollaw`](doc/sddspvacontrollaw.tex) go on if the command of
+  `-postChangeExecution` writes to its standard error output. Previously they
+  crashed or hung after the correction. If the command wrote nothing, each
+  correction left a temporary file in the current folder.
+- Programs that read or write PVs with PVAccess no longer wait forever if the
+  connection to an IOC ends while a request is under way. Previously loggers and
+  control programs could hang without a message, also after the IOC was back.
+  `sddspvalogger` could also crash at that moment. A connected PV that does not
+  answer a reading counts as not connected after `-pendIOtime`, or after 5 s if
+  that is less. Writes have no time limit while the PV stays connected. If the
+  connection ends before the answer, the program names the PV, because it may not
+  have the new value.
+- `sddslogTurnByTurnDAQ` ends on Windows. Previously it wrote its data and then
+  never ended. It and [`sddswget`](doc/sddswget.tex) with `-provider=pva` also no
+  longer wait forever for an answer that was lost with the connection. They end
+  with exit status 1, with the same time limit for readings as above.
+  `sddslogTurnByTurnDAQ` keeps the readings that it already has.
 
 ## Repository layout
 

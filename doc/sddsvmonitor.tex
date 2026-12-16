@@ -197,7 +197,8 @@ Many time-related parameters which don't change values throughout the file are d
   \item {\tt -oncaerror=\{useZero|skipPage|exit\}} --- Selects action taken when a channel access error occurs.
                 The default is using zero (\verb+useZero+) for the value of the process variable
                 with the channel access error, and resuming execution. The second option (\verb+skipPage+) is to
-                simply throw away all the data for that read step, and resume execution.
+                simply throw away all the data for that read step, and resume execution
+                after the time given by \verb+-interval+.
                 The third option is to exit the program.
   \item {\tt -PVlist=<filename>} --- Specifies a file in which to write
                 the names of all PVs monitored.

@@ -49,6 +49,7 @@
 #include "SDDS.h"
 #include "sddsInput.h"
 #include "SDDSepics.h"
+#include "pvaThreadSleep.h"
 #include "pvaSDDS.h"
 #include "libruncontrol.h"
 
@@ -484,19 +485,6 @@ public:
     }
   }
 };
-
-#if defined(_WIN32)
-#  include <thread>
-#  include <chrono>
-int nanosleep(const struct timespec *req, struct timespec *rem) {
-  long double ldSeconds;
-  long mSeconds;
-  ldSeconds = req->tv_sec + req->tv_nsec;
-  mSeconds = ldSeconds / 1000000;
-  std::this_thread::sleep_for(std::chrono::microseconds(mSeconds));
-  return (0);
-}
-#endif
 
 long pvaThreadSleep(long double seconds) {
   struct timespec delayTime;

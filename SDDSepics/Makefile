@@ -123,7 +123,7 @@ endif
 ifeq ($(OS), Windows)
   # There are no dependency files with MSVC. A change of the structures in this header
   # must reach every program that uses them.
-  EXTRA_CXX_OBJ_DEPS += pvaSDDS.h
+  EXTRA_CXX_OBJ_DEPS += pvaSDDS.h pvaThreadSleep.h
   CFLAGS += -wd4101 -wd4244 -wd4250 -wd4267 -wd4275 -w44355 -w44344 -w44251 -I$(EPICS_BASE)/include/compiler/msvc -I$(EPICS_BASE)/include/os/WIN32 -I$(SDDS_REPO)/lzma -D_SILENCE_TR1_NAMESPACE_DEPRECATION_WARNING -DEPICS_CALL_DLL
   override CXXFLAGS += -wd4101 -wd4244 -wd4250 -wd4267 -wd4275 -w44355 -w44344 -w44251 -I$(EPICS_BASE)/include/compiler/msvc -I$(EPICS_BASE)/include/os/WIN32 -I$(SDDS_REPO)/lzma -permissive -D_SILENCE_TR1_NAMESPACE_DEPRECATION_WARNING -DEPICS_CALL_DLL
   PROD_LIBS += runControl.lib $(GSL_LINK_LIBS)

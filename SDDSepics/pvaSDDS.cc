@@ -53,8 +53,10 @@
 #include <set>
 #include <sstream>
 #include <cadef.h>
+#include <epicsEvent.h>
 #include <epicsGuard.h>
 #include <epicsMutex.h>
+#include <epicsTime.h>
 
 static uint32_t GetElementCountFromNelm(PVA_OVERALL *pva, long index, size_t currentCount);
 
@@ -71,6 +73,9 @@ static bool EnsureGetReadingCapacity(PVA_OVERALL *pva, long index, long required
 static bool RefreshConnectionState(PVA_OVERALL *pva);
 static bool RefreshSharedGetRequests(PVA_OVERALL *pva);
 static void MarkInternalDisconnected(PVA_OVERALL *pva, long internalIndex);
+static void DiscardSharedGet(PVA_OVERALL *pva, long internalIndex);
+static bool UpdateReadStructure(PVA_OVERALL *pva, long index);
+static epics::pvData::PVStructurePtr GetReadStructure(PVA_OVERALL *pva, long index);
 static bool GetPVARequestedPath(PVA_OVERALL *pva, long index, std::string &path);
 static bool HasGetData(PVA_OVERALL *pva, long index);
 static void UpdateAlarmSeverity(PVA_OVERALL *pva, long index,
@@ -230,9 +235,8 @@ static long CheckCAPuts(PVA_OVERALL *pva, const std::vector<long> &puts, struct 
       searching = true;
     }
   }
-  //The PVs are connected already, so a longer limit than the one of the user only matters on a slow network
   if (searching)
-    ca_pend_io(pva->pendIOTime > 5 ? pva->pendIOTime : 5);
+    ca_pend_io(GetAnswerTimeLimit(pva->pendIOTime));
   for (size_t i = 0; i < puts.size(); i++) {
     std::map<std::string, chid>::iterator channel = caPutChannels.find(pva->pvaChannelNames[puts[i]]);
     if (channel != caPutChannels.end() && ca_state(channel->second) == cs_conn &&
@@ -341,6 +345,8 @@ static bool RefreshSharedGetRequests(PVA_OVERALL *pva) {
     if (pva->pvaProvider[i].compare("pva") == 0 && internalIndex >= 0 &&
         internalIndex < pva->numInternalPVs && changed[internalIndex]) {
       pva->pvaClientGetPtr[i].reset();
+      pva->pvaGetAnswers[i].reset();
+      pva->pvaReadStructure[i].reset();
       pva->pvaData[i].haveGetPtr = false;
     }
   }
@@ -358,6 +364,18 @@ static void MarkInternalDisconnected(PVA_OVERALL *pva, long internalIndex) {
   }
 }
 
+//The next reading creates a new get
+static void DiscardSharedGet(PVA_OVERALL *pva, long internalIndex) {
+  pva->pvaClientGetOwner[internalIndex] = -1;
+  for (long i = 0; i < pva->numPVs; i++) {
+    if (pva->pvaData[i].L2Ptr == internalIndex) {
+      pva->pvaClientGetPtr[i].reset();
+      pva->pvaGetAnswers[i].reset();
+      pva->pvaData[i].haveGetPtr = false;
+    }
+  }
+}
+
 static bool GetPVARequestedPath(PVA_OVERALL *pva, long index, std::string &path) {
   if (pva == NULL || index < 0 || index >= pva->numPVs ||
       pva->pvaProvider[index].compare("pva") != 0)
@@ -372,9 +390,24 @@ static bool GetPVARequestedPath(PVA_OVERALL *pva, long index, std::string &path)
 static bool HasGetData(PVA_OVERALL *pva, long index) {
   return pva != NULL && index >= 0 && index < pva->numPVs &&
          (size_t)index < pva->isConnected.size() && pva->isConnected[index] &&
-         (size_t)index < pva->pvaClientGetPtr.size() && pva->pvaClientGetPtr[index] &&
-         pva->pvaClientGetPtr[index]->getData() &&
-         pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+         GetReadStructure(pva, index);
+}
+
+//Returns false if there are no values. getData() fails if the connection has ended since they arrived.
+static bool UpdateReadStructure(PVA_OVERALL *pva, long index) {
+  try {
+    pva->pvaReadStructure[index] = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  } catch (std::exception &) {
+    return false;
+  }
+  return true;
+}
+
+//The values of the last successful reading, also if the PV is no longer connected, or NULL
+static epics::pvData::PVStructurePtr GetReadStructure(PVA_OVERALL *pva, long index) {
+  if (pva->useGetCallbacks && pva->pvaClientGetPtr[index])
+    UpdateReadStructure(pva, index);
+  return pva->pvaReadStructure[index];
 }
 
 static void UpdateAlarmSeverity(PVA_OVERALL *pva, long index,
@@ -588,6 +621,9 @@ void allocPVA(PVA_OVERALL *pva, long PVs, long repeats) {
   pva->pvaClientGetPtr.resize(pva->numPVs);
   pva->pvaClientPutPtr.resize(pva->numPVs);
   pva->pvaClientMonitorPtr.resize(pva->numPVs);
+  pva->pvaGetAnswers.resize(pva->numPVs);
+  pva->pvaPutAnswers.resize(pva->numPVs);
+  pva->pvaReadStructure.resize(pva->numPVs);
 
   return;
 }
@@ -672,6 +708,9 @@ void reallocPVA(PVA_OVERALL *pva, long PVs, long repeats) {
   pva->pvaClientGetPtr.resize(pva->numPVs);
   pva->pvaClientPutPtr.resize(pva->numPVs);
   pva->pvaClientMonitorPtr.resize(pva->numPVs);
+  pva->pvaGetAnswers.resize(pva->numPVs);
+  pva->pvaPutAnswers.resize(pva->numPVs);
+  pva->pvaReadStructure.resize(pva->numPVs);
 
   return;
 }
@@ -740,10 +779,14 @@ void freePVA(PVA_OVERALL *pva) {
   pva->pvaClientGetPtr.clear();
   pva->pvaClientPutPtr.clear();
   pva->pvaClientMonitorPtr.clear();
+  pva->pvaGetAnswers.clear();
+  pva->pvaPutAnswers.clear();
+  pva->pvaReadStructure.clear();
   pva->pvaClientMultiChannelPtr.clear();
   pva->pvaClientChannelArray.clear();
   pva->pvaClientGetOwner.clear();
   pva->pvaClientGetRequest.clear();
+  pva->nelmChannels.clear();
   pva->pvaClientPtr.reset();
   pva->numPVs = 0;
   pva->numInternalPVs = 0;
@@ -970,74 +1013,6 @@ long GetPVAValues(PVA_OVERALL *pva) {
   return GetPVAValues(pvaArray, 1);
 }
 
-long GetPVAValuesOld(PVA_OVERALL **pva, long count) {
-  long i, num = 0, n;
-  epics::pvData::Status status;
-
-  for (n = 0; n < count; n++) {
-    if (pva[n] != NULL) {
-      if (!RefreshConnectionState(pva[n])) {
-        pva[n]->numNotConnected = pva[n]->numPVs;
-        continue;
-      }
-      const epics::pvaClient::PvaClientChannelArray &pvaClientChannelArray = pva[n]->pvaClientChannelArray;
-      for (i = 0; i < pva[n]->numPVs; i++) {
-        if (pva[n]->pvaData[i].skip == true) {
-          continue;
-        }
-        pva[n]->isConnected[i] = pva[n]->isInternalConnected[pva[n]->pvaData[i].L2Ptr];
-        if (pva[n]->isConnected[i]) {
-          if (pva[n]->pvaData[i].haveGetPtr == false) {
-            pva[n]->pvaClientGetPtr[i] = pvaClientChannelArray[pva[n]->pvaData[i].L2Ptr]->createGet(pva[n]->pvaChannelNamesSub[i]);
-            pva[n]->pvaData[i].haveGetPtr = true;
-            if (pva[n]->useGetCallbacks) {
-              pva[n]->pvaClientGetPtr[i]->setRequester((epics::pvaClient::PvaClientGetRequesterPtr)pva[n]->getReqPtr);
-            }
-          }
-          try {
-            pva[n]->pvaClientGetPtr[i]->issueGet();
-          } catch (std::exception &e) {
-            num++;
-            pva[n]->isConnected[i] = false;
-            //std::cerr << "Error: invalid sub-field name: " + pva[n]->pvaChannelNamesSub[i] + "\n";
-            //return 1;
-          }
-        } else {
-          num++;
-        }
-      }
-      pva[n]->numNotConnected = num;
-    }
-  }
-
-  for (n = 0; n < count; n++) {
-    if ((pva[n] != NULL) && (pva[n]->useGetCallbacks == false)) {
-      for (i = 0; i < pva[n]->numPVs; i++) {
-        if (pva[n]->pvaData[i].skip == true) {
-          continue;
-        }
-        if (pva[n]->isConnected[i]) {
-          status = pva[n]->pvaClientGetPtr[i]->waitGet();
-          if (!status.isSuccess()) {
-            fprintf(stderr, "error: %s did not respond to the \"get\" request\n", pva[n]->pvaChannelNames[i].c_str());
-            pva[n]->isConnected[i] = false;
-            pva[n]->numNotConnected++;
-            //return (1);
-          }
-        }
-      }
-    }
-  }
-  for (n = 0; n < count; n++) {
-    if ((pva[n] != NULL) && (pva[n]->useGetCallbacks == false)) {
-      if (ExtractPVAValues(pva[n]) == 1) {
-        return (1);
-      }
-    }
-  }
-  return (0);
-}
-
 struct RequestFieldNode {
   RequestFieldNode() : wholeField(false) {
   }
@@ -1109,16 +1084,64 @@ std::string convertToProperRequestFormat(const std::vector<std::string>& input) 
   return result.str();
 }
 
+static void CountNotConnected(PVA_OVERALL *pva) {
+  pva->numNotConnected = 0;
+  for (long i = 0; i < pva->numPVs; i++) {
+    if (!pva->pvaData[i].skip && !pva->isConnected[i])
+      pva->numNotConnected++;
+  }
+}
+
+//PVA fields on one top-level channel share the get of one of them
+static bool IsSharedGetOwner(PVA_OVERALL *pva, long index) {
+  return pva->pvaProvider[index].compare("pva") == 0 &&
+         pva->pvaClientGetOwner[pva->pvaData[index].L2Ptr] == index;
+}
+
+/*
+  Connect the new gets of PVAccess, and request the values of all PVAccess PVs. PVs that can't be
+  read are marked as not connected.
+*/
+static void IssueSharedGets(PVA_OVERALL **pva, long count, const std::vector<std::pair<long, long> > &newGets) {
+  epicsUInt64 start = epicsMonotonicGet();
+  for (size_t j = 0; j < newGets.size(); j++) {
+    PVA_OVERALL *group = pva[newGets[j].first];
+    long i = newGets[j].second;
+    long internalIndex = group->pvaData[i].L2Ptr;
+    if (!group->pvaGetAnswers[i]->wait(start, GetAnswerTimeLimit(group->pendIOTime))) {
+      fprintf(stderr, "error: %s did not respond to the \"get\" request\n", group->pvaChannelNames[i].c_str());
+      DiscardSharedGet(group, internalIndex);
+      MarkInternalDisconnected(group, internalIndex);
+    } else if (!group->pvaGetAnswers[i]->getStatus().isSuccess()) {
+      MarkInternalDisconnected(group, internalIndex);
+    }
+  }
+  for (long n = 0; n < count; n++) {
+    if (pva[n] == NULL || pva[n]->useGetCallbacks)
+      continue;
+    for (long i = 0; i < pva[n]->numPVs; i++) {
+      if (pva[n]->pvaData[i].skip || !pva[n]->isConnected[i] || !IsSharedGetOwner(pva[n], i))
+        continue;
+      try {
+        pva[n]->pvaGetAnswers[i]->issue(*pva[n]->pvaClientGetPtr[i], &epics::pvaClient::PvaClientGet::issueGet);
+      } catch (std::exception &e) {
+        DiscardSharedGet(pva[n], pva[n]->pvaData[i].L2Ptr);
+        MarkInternalDisconnected(pva[n], pva[n]->pvaData[i].L2Ptr);
+      }
+    }
+  }
+}
+
 long GetPVAValues(PVA_OVERALL **pva, long count) {
   long i, n;
   epics::pvData::Status status;
+  std::vector<std::pair<long, long> > newGets;
 
   if (pva == NULL || count < 0)
     return (1);
 
   for (n = 0; n < count; n++) {
     if (pva[n] != NULL) {
-      long numNotConnected = 0;
       if (!RefreshConnectionState(pva[n])) {
         fprintf(stderr, "error: PVA channels have not been connected\n");
         return (1);
@@ -1145,11 +1168,14 @@ long GetPVAValues(PVA_OVERALL **pva, long count) {
                   pva[n]->pvaClientGetPtr[i]->setRequester((epics::pvaClient::PvaClientGetRequesterPtr)pva[n]->getReqPtr);
                 }
               }
+              pva[n]->pvaClientGetPtr[i]->issueGet();
             } else {
               // PVA fields on one top-level channel share a single network get.
               long owner = pva[n]->pvaClientGetOwner[internalIndex];
               if (owner >= 0 && (owner >= pva[n]->numPVs || pva[n]->pvaData[owner].skip ||
-                                 !pva[n]->pvaClientGetPtr[owner])) {
+                                 !pva[n]->pvaClientGetPtr[owner] ||
+                                 (!pva[n]->useGetCallbacks &&
+                                  (!pva[n]->pvaGetAnswers[owner] || pva[n]->pvaGetAnswers[owner]->wasInterrupted())))) {
                 owner = -1;
                 pva[n]->pvaClientGetOwner[internalIndex] = -1;
               }
@@ -1159,20 +1185,23 @@ long GetPVAValues(PVA_OVERALL **pva, long count) {
                 pva[n]->pvaData[i].haveGetPtr = true;
                 if (pva[n]->useGetCallbacks) {
                   pva[n]->pvaClientGetPtr[i]->setRequester((epics::pvaClient::PvaClientGetRequesterPtr)pva[n]->getReqPtr);
+                } else {
+                  pva[n]->pvaGetAnswers[i].reset(new PVAAnswers(pvaClientChannelArray[internalIndex]));
+                  pva[n]->pvaClientGetPtr[i]->setRequester(pva[n]->pvaGetAnswers[i]);
+                  pva[n]->pvaGetAnswers[i]->issueConnect(*pva[n]->pvaClientGetPtr[i]);
+                  newGets.push_back(std::make_pair(n, i));
                 }
               } else if (i != owner) {
                 pva[n]->pvaClientGetPtr[i] = pva[n]->pvaClientGetPtr[owner];
                 pva[n]->pvaData[i].haveGetPtr = true;
               }
-            }
-
-            bool ownsGetRequest = pva[n]->pvaProvider[i].compare("pva") != 0 ||
-                                  pva[n]->pvaClientGetOwner[internalIndex] == i;
-            if (ownsGetRequest) {
-              pva[n]->pvaClientGetPtr[i]->issueGet();
+              if (pva[n]->useGetCallbacks && pva[n]->pvaClientGetOwner[internalIndex] == i)
+                pva[n]->pvaClientGetPtr[i]->issueGet();
             }
           } catch (std::exception &e) {
             if (pva[n]->pvaProvider[i].compare("pva") == 0) {
+              if (!pva[n]->useGetCallbacks)
+                DiscardSharedGet(pva[n], internalIndex);
               MarkInternalDisconnected(pva[n], internalIndex);
             } else {
               pva[n]->isConnected[i] = false;
@@ -1180,42 +1209,53 @@ long GetPVAValues(PVA_OVERALL **pva, long count) {
           }
         }
       }
-      for (i = 0; i < pva[n]->numPVs; i++) {
-        if (!pva[n]->pvaData[i].skip && !pva[n]->isConnected[i])
-          numNotConnected++;
-      }
-      pva[n]->numNotConnected = numNotConnected;
+      CountNotConnected(pva[n]);
     }
   }
+  IssueSharedGets(pva, count, newGets);
+
+  epicsUInt64 start = epicsMonotonicGet();
   for (n = 0; n < count; n++) {
     if ((pva[n] != NULL) && (pva[n]->useGetCallbacks == false)) {
       for (i = 0; i < pva[n]->numPVs; i++) {
         if (pva[n]->pvaData[i].skip == true) {
           continue;
         }
-        bool ownsGetRequest = pva[n]->pvaProvider[i].compare("pva") != 0 ||
-                              pva[n]->pvaClientGetOwner[pva[n]->pvaData[i].L2Ptr] == i;
-        if (pva[n]->isConnected[i] && ownsGetRequest) {
-          bool getFailed = false;
+        if (!pva[n]->isConnected[i])
+          continue;
+        long internalIndex = pva[n]->pvaData[i].L2Ptr;
+        bool read = false;
+        if (pva[n]->pvaProvider[i].compare("pva") != 0) {
           try {
             status = pva[n]->pvaClientGetPtr[i]->waitGet();
+            read = status.isSuccess() && UpdateReadStructure(pva[n], i);
           } catch (std::exception &e) {
-            getFailed = true;
           }
-          if (getFailed || !status.isSuccess()) {
-            fprintf(stderr, "error: %s did not respond to the \"get\" request\n", pva[n]->pvaChannelNames[i].c_str());
-            if (pva[n]->pvaProvider[i].compare("pva") == 0)
-              MarkInternalDisconnected(pva[n], pva[n]->pvaData[i].L2Ptr);
-            else
-              pva[n]->isConnected[i] = false;
+          if (!read)
+            pva[n]->isConnected[i] = false;
+        } else if (IsSharedGetOwner(pva[n], i)) {
+          PVAAnswersPtr answers = pva[n]->pvaGetAnswers[i];
+          epics::pvData::PVStructurePtr structure;
+          if (!answers->wait(start, GetAnswerTimeLimit(pva[n]->pendIOTime)))
+            DiscardSharedGet(pva[n], internalIndex);
+          else if (answers->getStatus().isSuccess())
+            structure = answers->getStructure();
+          if (structure) {
+            read = true;
+            for (long j = 0; j < pva[n]->numPVs; j++) {
+              if (pva[n]->pvaData[j].L2Ptr == internalIndex)
+                pva[n]->pvaReadStructure[j] = structure;
+            }
+          } else {
+            MarkInternalDisconnected(pva[n], internalIndex);
           }
+        } else {
+          continue;
         }
+        if (!read)
+          fprintf(stderr, "error: %s did not respond to the \"get\" request\n", pva[n]->pvaChannelNames[i].c_str());
       }
-      pva[n]->numNotConnected = 0;
-      for (i = 0; i < pva[n]->numPVs; i++) {
-        if (!pva[n]->pvaData[i].skip && !pva[n]->isConnected[i])
-          pva[n]->numNotConnected++;
-      }
+      CountNotConnected(pva[n]);
     }
   }
   for (n = 0; n < count; n++) {
@@ -1690,7 +1730,7 @@ static epics::pvData::PVFieldPtr GetRequestedField(PVA_OVERALL *pva, long index)
   if (!HasGetData(pva, index))
     return epics::pvData::PVFieldPtr();
 
-  epics::pvData::PVStructurePtr root = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  epics::pvData::PVStructurePtr root = GetReadStructure(pva, index);
   std::string requestedPath;
   if (GetPVARequestedPath(pva, index, requestedPath))
     return ResolveFieldByPath(pva, index, root, requestedPath, false);
@@ -1878,12 +1918,12 @@ long ExtractStructureValue(PVA_OVERALL *pva, long index, epics::pvData::PVFieldP
       if (pos != std::string::npos) {
         afterDot = afterDot.substr(pos + 1);
       } else {
-        pva->pvaClientGetPtr[index]->getData()->getPVStructure()->dumpValue(std::cerr);
+        GetReadStructure(pva, index)->dumpValue(std::cerr);
         fprintf(stderr, "Error: sub-field is not specific enough\n");
         return (1);
       }
     } else {
-      pva->pvaClientGetPtr[index]->getData()->getPVStructure()->dumpValue(std::cerr);
+      GetReadStructure(pva, index)->dumpValue(std::cerr);
       fprintf(stderr, "Error: sub-field is not specific enough\n");
       return (1);
     }
@@ -1975,114 +2015,6 @@ long ExtractStructureValue(PVA_OVERALL *pva, long index, epics::pvData::PVFieldP
   return (1);
 }
 
-long ExtractPVAValuesOld(PVA_OVERALL *pva) {
-  long i, j;
-  std::string id;
-  std::string afterDot;
-  bool monitorMode = false;
-  epics::pvData::PVStructurePtr pvStructurePtr;
-  for (i = 0; i < pva->numPVs; i++) {
-    if (pva->pvaData[i].skip == true) {
-      continue;
-    }
-    if (pva->isConnected[i]) {
-      pvStructurePtr = pva->pvaClientGetPtr[i]->getData()->getPVStructure();
-      UpdateAlarmSeverity(pva, i, pvStructurePtr);
-      if (GetPVARequestedPath(pva, i, afterDot)) {
-        if (ExtractByPath(pva, i, pvStructurePtr, afterDot, monitorMode))
-          return (1);
-        continue;
-      }
-      id = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getID();
-      if (id == "epics:nt/NTScalar:1.0") {
-        if (ExtractNTScalarValue(pva, i, pvStructurePtr, monitorMode)) {
-          return (1);
-        }
-      } else if (id == "epics:nt/NTScalarArray:1.0") {
-        if (ExtractNTScalarArrayValue(pva, i, pvStructurePtr, monitorMode)) {
-          return (1);
-        }
-      } else if (id == "epics:nt/NTEnum:1.0") {
-        if (ExtractNTEnumValue(pva, i, pvStructurePtr, monitorMode)) {
-          return (1);
-        }
-      } else if (id == "structure") {
-        epics::pvData::PVFieldPtrArray PVFieldPtrArray;
-        long fieldCount;
-        PVFieldPtrArray = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getPVFields();
-        fieldCount = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getNumberFields();
-        if (fieldCount > 1) {
-          if (PVFieldPtrArray[0]->getFieldName() != "value") {
-            pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
-            fprintf(stderr, "Error: sub-field is not specific enough\n");
-            return (1);
-          }
-        }
-        if (fieldCount == 0) {
-          fprintf(stderr, "Error: sub-field does not exist for %s\n", pva->pvaChannelNames[i].c_str());
-          return (1);
-        }
-        switch (PVFieldPtrArray[0]->getField()->getType()) {
-        case epics::pvData::scalar: {
-          if (ExtractScalarValue(pva, i, PVFieldPtrArray[0], monitorMode)) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::scalarArray: {
-          if (ExtractScalarArrayValue(pva, i, PVFieldPtrArray[0], monitorMode)) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::structure: {
-          if (ExtractStructureValue(pva, i, PVFieldPtrArray[0], monitorMode)) {
-            return (1);
-          }
-          break;
-        }
-        case epics::pvData::union_: {
-          if (ExtractUnionValue(pva, i, PVFieldPtrArray[0], monitorMode)) {
-            return (1);
-          }
-          break;
-        }
-        default: {
-          std::cerr << "ERROR: Need code to handle " << PVFieldPtrArray[0]->getField()->getType() << std::endl;
-          return (1);
-        }
-        }
-        if (pva->includeAlarmSeverity && (fieldCount > 1)) {
-          for (j = 0; j < fieldCount; j++) {
-            if (PVFieldPtrArray[j]->getFieldName() == "alarm") {
-              if (PVFieldPtrArray[j]->getField()->getType() == epics::pvData::structure) {
-                epics::pvData::PVStructurePtr alarmStructurePtr;
-
-                alarmStructurePtr = std::tr1::static_pointer_cast<epics::pvData::PVStructure>(PVFieldPtrArray[j]);
-                epics::pvData::PVScalarPtr severity = alarmStructurePtr->getSubField<epics::pvData::PVScalar>("severity");
-                if (!severity) {
-                  pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
-                  fprintf(stderr, "Error: alarm->severity field is missing\n");
-                  return (1);
-                }
-                pva->pvaData[i].alarmSeverity = severity->getAs<int>();
-              }
-              break;
-            }
-          }
-        }
-      } else {
-#ifdef DEBUG
-        pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
-#endif
-        std::cerr << "Error: unrecognized structure ID (" << id << ")" << std::endl;
-        return (1);
-      }
-    }
-  }
-  return (0);
-}
-
 long ExtractPVAValues(PVA_OVERALL *pva) {
   long i, j;
   std::string id;
@@ -2095,15 +2027,15 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
-    if (pva->isConnected[i]) {
-      pvStructurePtr = pva->pvaClientGetPtr[i]->getData()->getPVStructure();
+    if (HasGetData(pva, i)) {
+      pvStructurePtr = GetReadStructure(pva, i);
       UpdateAlarmSeverity(pva, i, pvStructurePtr);
       if (GetPVARequestedPath(pva, i, afterDot)) {
         if (ExtractByPath(pva, i, pvStructurePtr, afterDot, monitorMode))
           return (1);
         continue;
       }
-      id = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getID();
+      id = pvStructurePtr->getStructure()->getID();
       if (id == "epics:nt/NTScalar:1.0") {
         if (ExtractNTScalarValue(pva, i, pvStructurePtr, monitorMode)) {
           return (1);
@@ -2119,8 +2051,8 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
       } else if (id == "structure") {
         epics::pvData::PVFieldPtrArray PVFieldPtrArray;
         long fieldCount;
-        PVFieldPtrArray = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getPVFields();
-        fieldCount = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getNumberFields();
+        PVFieldPtrArray = pvStructurePtr->getPVFields();
+        fieldCount = pvStructurePtr->getStructure()->getNumberFields();
         if (fieldCount == 0) {
           fprintf(stderr, "Error: sub-field does not exist for %s\n", pva->pvaChannelNames[i].c_str());
           return (1);
@@ -2131,17 +2063,17 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
             if (pos != std::string::npos) {
               afterDot = pva->pvaChannelNames[i].substr(pos + 1);
             } else {
-              pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
+              pvStructurePtr->dumpValue(std::cerr);
               fprintf(stderr, "Error: sub-field is not specific enough\n");
               return (1);
             }
             if (afterDot.find_first_of("[(@") != std::string::npos) {
-              if (ExtractByPath(pva, i, pva->pvaClientGetPtr[i]->getData()->getPVStructure(), afterDot, monitorMode)) {
+              if (ExtractByPath(pva, i, pvStructurePtr, afterDot, monitorMode)) {
                 return (1);
               }
               continue;
             }
-            pvFieldPtr = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getSubField(afterDot);
+            pvFieldPtr = pvStructurePtr->getSubField(afterDot);
             if (pvFieldPtr == NULL) {
               fprintf(stderr, "Error: sub-field does not exist for %s\n", pva->pvaChannelNames[i].c_str());
               return (1);
@@ -2212,7 +2144,7 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
           size_t pos = pva->pvaChannelNames[i].find('.');
           if (pos != std::string::npos) {
             afterDot = pva->pvaChannelNames[i].substr(pos + 1);
-            if (ExtractByPath(pva, i, pva->pvaClientGetPtr[i]->getData()->getPVStructure(), afterDot, monitorMode)) {
+            if (ExtractByPath(pva, i, pvStructurePtr, afterDot, monitorMode)) {
               return (1);
             }
             break;
@@ -2234,7 +2166,7 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
                 alarmStructurePtr = std::tr1::static_pointer_cast<epics::pvData::PVStructure>(PVFieldPtrArray[j]);
                 epics::pvData::PVScalarPtr severity = alarmStructurePtr->getSubField<epics::pvData::PVScalar>("severity");
                 if (!severity) {
-                  pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
+                  pvStructurePtr->dumpValue(std::cerr);
                   fprintf(stderr, "Error: alarm->severity field is missing\n");
                   return (1);
                 }
@@ -2246,7 +2178,7 @@ long ExtractPVAValues(PVA_OVERALL *pva) {
         }
       } else {
 #ifdef DEBUG
-        pva->pvaClientGetPtr[i]->getData()->getPVStructure()->dumpValue(std::cerr);
+        pvStructurePtr->dumpValue(std::cerr);
 #endif
         std::cerr << "Error: unrecognized structure ID (" << id << ")" << std::endl;
         return (1);
@@ -2707,13 +2639,59 @@ long PrepPut(PVA_OVERALL *pva, long index, char **value, long length) {
   return (0);
 }
 
+static void DiscardPut(PVA_OVERALL *pva, long index) {
+  pva->pvaClientPutPtr[index].reset();
+  pva->pvaPutAnswers[index].reset();
+  pva->pvaData[index].havePutPtr = false;
+}
+
+static bool HasAllAnswers(PVA_OVERALL *pva, const std::vector<long> &puts) {
+  bool complete = true;
+  epicsUInt64 start = epicsMonotonicGet();
+  for (size_t j = 0; j < puts.size(); j++) {
+    std::string reason = "no answer";
+    if (pva->pvaPutAnswers[puts[j]]->wait(start, GetAnswerTimeLimit(pva->pendIOTime))) {
+      epics::pvData::Status status = pva->pvaPutAnswers[puts[j]]->getStatus();
+      if (status.isSuccess())
+        continue;
+      reason = status.getMessage();
+    }
+    fprintf(stderr, "error: unable to create put request for %s: %s\n",
+            pva->pvaChannelNames[puts[j]].c_str(), reason.c_str());
+    complete = false;
+  }
+  return complete;
+}
+
+/*
+  Connect new PVAccess puts, and read the present values of their PVs. Otherwise, pvaClient does
+  this in getData(), without a time limit.
+*/
+static bool InitializePuts(PVA_OVERALL *pva, const std::vector<long> &puts) {
+  bool ready = true;
+  try {
+    for (size_t j = 0; j < puts.size(); j++)
+      pva->pvaPutAnswers[puts[j]]->issueConnect(*pva->pvaClientPutPtr[puts[j]]);
+    ready = HasAllAnswers(pva, puts);
+    for (size_t j = 0; ready && j < puts.size(); j++)
+      pva->pvaPutAnswers[puts[j]]->issue(*pva->pvaClientPutPtr[puts[j]], &epics::pvaClient::PvaClientPut::issueGet);
+    ready = ready && HasAllAnswers(pva, puts);
+  } catch (std::exception &e) {
+    fprintf(stderr, "error: unable to create put requests: %s\n", e.what());
+    ready = false;
+  }
+  for (size_t j = 0; !ready && j < puts.size(); j++)
+    DiscardPut(pva, puts[j]);
+  return ready;
+}
+
 /*
   Put the values from the pva structure and send them to the PVs. See cavput.cc for an example on how to populate this pva structure.
   Returns 1 if there was a problem. If PVs refused their values or did not answer, the other PVs were set, and putFailed tells which ones.
 */
 long PutPVAValues(PVA_OVERALL *pva) {
   long i, j, num = 0, failures = 0;
-  std::vector<long> caPuts;
+  std::vector<long> caPuts, newPuts;
   struct ca_client_context *caContext = NULL;
   std::string id;
   epics::pvData::Status status;
@@ -2727,6 +2705,8 @@ long PutPVAValues(PVA_OVERALL *pva) {
     if (pva->pvaData[i].skip == true) {
       continue;
     }
+    if (pva->pvaPutAnswers[i] && pva->pvaPutAnswers[i]->wasInterrupted())
+      DiscardPut(pva, i);
     pva->isConnected[i] = pva->isInternalConnected[pva->pvaData[i].L2Ptr];
     if (pva->isConnected[i] == false) {
       if (pva->pvaData[i].putPrepared) {
@@ -2739,18 +2719,25 @@ long PutPVAValues(PVA_OVERALL *pva) {
         pva->pvaClientPutPtr[i] = pvaClientChannelArray[pva->pvaData[i].L2Ptr]->createPut(pva->pvaChannelNamesSub[i]);
         if (pva->usePutCallbacks) {
           pva->pvaClientPutPtr[i]->setRequester((epics::pvaClient::PvaClientPutRequesterPtr)pva->putReqPtr);
+        } else if (pva->pvaProvider[i].compare("pva") == 0) {
+          pva->pvaPutAnswers[i].reset(new PVAAnswers(pvaClientChannelArray[pva->pvaData[i].L2Ptr]));
+          pva->pvaClientPutPtr[i]->setRequester(pva->pvaPutAnswers[i]);
+          newPuts.push_back(i);
         }
         pva->pvaData[i].havePutPtr = true;
       } catch (std::exception &e) {
         fprintf(stderr, "error: unable to create put request for %s: %s\n",
                 pva->pvaChannelNames[i].c_str(), e.what());
-        pva->pvaClientPutPtr[i].reset();
-        pva->pvaData[i].havePutPtr = false;
+        newPuts.push_back(i);
+        for (size_t k = 0; k < newPuts.size(); k++)
+          DiscardPut(pva, newPuts[k]);
         return (1);
       }
     }
   }
   pva->numNotConnected = num;
+  if (!InitializePuts(pva, newPuts))
+    return (1);
 
   for (i = 0; i < pva->numPVs; i++) {
     if (pva->pvaData[i].skip == true) {
@@ -2772,7 +2759,7 @@ long PutPVAValues(PVA_OVERALL *pva) {
         continue;
       }
       //get the id string from the GetPtr instead of the PutPtr
-      id = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getID();
+      id = GetReadStructure(pva, i)->getStructure()->getID();
       if (id == "epics:nt/NTScalar:1.0") {
         if (PutNTScalarValue(pva, i)) {
           return (1);
@@ -2862,7 +2849,10 @@ long PutPVAValues(PVA_OVERALL *pva) {
     }
     if (pva->pvaData[i].putPrepared) {
       try {
-        pva->pvaClientPutPtr[i]->issuePut();
+        if (pva->pvaPutAnswers[i])
+          pva->pvaPutAnswers[i]->issue(*pva->pvaClientPutPtr[i], &epics::pvaClient::PvaClientPut::issuePut);
+        else
+          pva->pvaClientPutPtr[i]->issuePut();
       } catch (std::exception &e) {
         fprintf(stderr, "error: unable to issue put request for %s: %s\n",
                 pva->pvaChannelNames[i].c_str(), e.what());
@@ -2879,7 +2869,21 @@ long PutPVAValues(PVA_OVERALL *pva) {
       if (pva->pvaData[i].putPrepared) {
         bool putFailed = false;
         try {
-          status = pva->pvaClientPutPtr[i]->waitPut();
+          if (pva->pvaPutAnswers[i]) {
+            //There is no time limit, because a server may answer only when it has finished
+            if (!pva->pvaPutAnswers[i]->wait(0, 0)) {
+              fprintf(stderr, "error: no answer from %s after the \"put\" request, so it may not have the new value\n", pva->pvaChannelNames[i].c_str());
+              DiscardPut(pva, i);
+              pva->pvaData[i].putFailed = true;
+              failures++;
+              continue;
+            }
+            status = pva->pvaPutAnswers[i]->getStatus();
+            if (status.isSuccess())
+              pva->pvaClientPutPtr[i]->getData()->getChangedBitSet()->clear();
+          } else {
+            status = pva->pvaClientPutPtr[i]->waitPut();
+          }
         } catch (std::exception &e) {
           putFailed = true;
         }
@@ -3267,8 +3271,8 @@ long ExtractPVAUnits(PVA_OVERALL *pva) {
     }
     pva->pvaData[i].units = NULL;
     if (HasGetData(pva, i)) {
-      PVFieldPtrArray = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getPVFields();
-      fieldCount = pva->pvaClientGetPtr[i]->getData()->getPVStructure()->getStructure()->getNumberFields();
+      PVFieldPtrArray = GetReadStructure(pva, i)->getPVFields();
+      fieldCount = GetReadStructure(pva, i)->getStructure()->getNumberFields();
       for (j = 0; j < fieldCount; j++) {
         if (PVFieldPtrArray[j]->getFieldName() == "display") {
           pvStructurePtr = std::tr1::static_pointer_cast<epics::pvData::PVStructure>(PVFieldPtrArray[j]);
@@ -3384,13 +3388,13 @@ std::string GetAlarmSeverity(PVA_OVERALL *pva, long index) {
 std::string GetStructureID(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return "unknown";
-  return pva->pvaClientGetPtr[index]->getData()->getPVStructure()->getStructure()->getID();
+  return GetReadStructure(pva, index)->getStructure()->getID();
 }
 std::string GetFieldType(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return "unknown";
 
-  epics::pvData::PVStructurePtr root = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  epics::pvData::PVStructurePtr root = GetReadStructure(pva, index);
   std::string requestedPath;
   if (GetPVARequestedPath(pva, index, requestedPath)) {
     epics::pvData::PVFieldPtr requestedField = ResolveFieldByPath(pva, index, root, requestedPath, false);
@@ -3406,11 +3410,19 @@ std::string GetFieldType(PVA_OVERALL *pva, long index) {
 bool IsEnumFieldType(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return false;
-  if (pva->pvaClientGetPtr[index]->getData()->getPVStructure()->getStructure()->getID() == "epics:nt/NTEnum:1.0")
+  if (GetReadStructure(pva, index)->getStructure()->getID() == "epics:nt/NTEnum:1.0")
     return true;
   else
     return false;
 }
+
+/*
+  Get the number of elements of an array, or the size of the waveform record if it is still empty.
+
+  The channel to the NELM field is kept in pva and released by freePVA. PvaClient::channel() would
+  keep it in a cache that lives until the libraries are unloaded. The provider for Channel Access
+  then waits for threads that have already ended, and the program never exits.
+*/
 static uint32_t GetElementCountFromNelm(PVA_OVERALL *pva, long index, size_t currentCount) {
   if (currentCount != 0)
     return currentCount > UINT32_MAX ? UINT32_MAX : (uint32_t)currentCount;
@@ -3429,7 +3441,12 @@ static uint32_t GetElementCountFromNelm(PVA_OVERALL *pva, long index, size_t cur
   std::string nelmName = baseName + ".NELM";
 
   try {
-    epics::pvaClient::PvaClientChannelPtr channel = pva->pvaClientPtr->channel(nelmName, "ca", 1.0);
+    epics::pvaClient::PvaClientChannelPtr &channel = pva->nelmChannels[nelmName];
+    if (!channel) {
+      epics::pvaClient::PvaClientChannelPtr newChannel = pva->pvaClientPtr->createChannel(nelmName, "ca");
+      newChannel->connect(1.0);
+      channel = newChannel;
+    }
     epics::pvaClient::PvaClientGetPtr getPtr = channel->createGet();
     getPtr->issueGet();
     epics::pvData::Status status = getPtr->waitGet();
@@ -3446,10 +3463,11 @@ static uint32_t GetElementCountFromNelm(PVA_OVERALL *pva, long index, size_t cur
     return 0;
   }
 }
+
 uint32_t GetElementCount(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return 0;
-  epics::pvData::PVStructurePtr root = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  epics::pvData::PVStructurePtr root = GetReadStructure(pva, index);
   if (root->getStructure()->getID() == "epics:nt/NTEnum:1.0")
     return 1;
   epics::pvData::PVFieldPtr requestedField = GetRequestedField(pva, index);
@@ -3467,7 +3485,7 @@ uint32_t GetElementCount(PVA_OVERALL *pva, long index) {
 std::string GetNativeDataType(PVA_OVERALL *pva, long index) {
   if (!HasGetData(pva, index))
     return "unknown";
-  epics::pvData::PVStructurePtr root = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  epics::pvData::PVStructurePtr root = GetReadStructure(pva, index);
   if (root->getStructure()->getID() == "epics:nt/NTEnum:1.0")
     return "string";
   epics::pvData::PVFieldPtr requestedField = GetRequestedField(pva, index);
@@ -3500,7 +3518,7 @@ uint32_t GetEnumChoices(PVA_OVERALL *pva, long index, char ***enumChoices) {
   *enumChoices = NULL;
   if (!HasGetData(pva, index))
     return 0;
-  pvStructurePtr = pva->pvaClientGetPtr[index]->getData()->getPVStructure();
+  pvStructurePtr = GetReadStructure(pva, index);
   fieldCount = pvStructurePtr->getStructure()->getNumberFields();
   id = pvStructurePtr->getStructure()->getID();
   if (id == "epics:nt/NTEnum:1.0") {

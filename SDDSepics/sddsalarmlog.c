@@ -22,6 +22,7 @@
 #include <cadef.h>
 #include <alarm.h>
 #include <epicsMutex.h>
+#include <epicsTime.h>
 /* If you get an error compiling this next few lines it
    means that the number or elements in alarmSeverityString
    and/or alarmStatusString have to change to match those
@@ -235,7 +236,9 @@ typedef struct
   int32_t bdaIndex;
 } CHANNEL_INFO;
 
-typedef struct {
+/* An alarm that waits for its related value */
+typedef struct pending_event {
+  struct pending_event *next;
   long index;
   double theTime, Hour, HourIOC, duration;
   short statusIndex, severityIndex;
@@ -253,6 +256,8 @@ void RelatedValueEventHandler(struct event_handler_args event);
 void LogUnconnectedEvents(void);
 void LogEventToFile(long index, double theTime, double Hour, double HourIOC, double duration,
                     short statusIndex, short severityIndex, char *relatedValueString);
+static void removePendingEvent(PENDING_EVENT *pending);
+static void logPendingEvent(PENDING_EVENT *pending, const char *relatedValueString);
 long CheckForRequiredElements(char *filename, unsigned long mode);
 long CheckAlarmLogFile(char *filename, double *StartTime, double *StartDay, double *StartHour,
                        double *StartJulianDay, double *StartMonth,
@@ -267,11 +272,13 @@ static long iControlNameIndex = -1, iAlarmStatusIndex = -1, iAlarmSeverityIndex 
   iDescription = -1, iRelatedName = -1, iRelatedValueString = -1,
   iHourIOC = -1;
 static long logfileRow = 0, logfileRows = 0, logfileRowsWritten = 0;
-static double startTime, startHour, hourOffset = 0, timeZoneOffsetInHours = 0;
+static double startTime, startHour, hourOffset = 0;
 static short alarmsOccurred = 0;
 static double HourAdjust = 0, HourIOCAdjust = 0;
 
 static epicsMutexId logMutex = NULL;
+/* Alarms that wait for their related value, in the order of their arrival */
+static PENDING_EVENT *pendingEvents = NULL;
 
 static unsigned long CondMode = 0;
 static char **CondDeviceName = NULL, **CondReadMessage = NULL, *CondFile = NULL;
@@ -280,9 +287,6 @@ static double *CondDataBuffer = NULL;
 static chid *CondCHID = NULL;
 static long conditions = 0;
 static volatile long conditionsPass = 1;
-
-/* offset in seconds between EPICS start-of-EPOCH and UNIX start-of-EPOCH */
-#define EPOCH_OFFSET 631173600
 
 unsigned long outputMode = 0;
 #define EXPLICIT 0x0001U
@@ -307,6 +311,8 @@ void rc_interrupt_handler(void);
 
 static volatile sig_atomic_t sigint = 0;
 static volatile sig_atomic_t terminateSignal = 0;
+/* finishing: only related values are still accepted. shuttingDown: nothing is. */
+static volatile sig_atomic_t finishing = 0;
 static volatile sig_atomic_t shuttingDown = 0;
 
 int main(int argc, char **argv) {
@@ -337,8 +343,6 @@ int main(int argc, char **argv) {
   int watchInput = 0;
 
   SDDS_RegisterProgramName(argv[0]);
-
-  timeZoneOffsetInHours = epicsSecondsWestOfUTC() / 3600.0;
 
   pendEventTime = DEFAULT_PEND_EVENT;
   verbose = 0;
@@ -677,7 +681,7 @@ int main(int argc, char **argv) {
 
   alarmsOccurred = 0;
   HourAdjust = startHour - startTime / 3600.0 - hourOffset;
-  HourIOCAdjust = HourAdjust + EPOCH_OFFSET / 3600.0 - timeZoneOffsetInHours;
+  HourIOCAdjust = HourAdjust + POSIX_TIME_AT_EPICS_EPOCH / 3600.0;
 
   if (CondFile) {
     if (!getConditionsData(&CondDeviceName, &CondReadMessage, &CondScaleFactor,
@@ -732,7 +736,8 @@ int main(int argc, char **argv) {
     if ((dailyFiles && HourNow < LastHour)) {
       /* must start a new file */
       epicsMutexLock(logMutex);
-      if (!SDDS_Terminate(&logDataset)) {
+      if ((alarmsOccurred && !SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) ||
+          !SDDS_Terminate(&logDataset)) {
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         epicsMutexUnlock(logMutex);
         exitCode = 1;
@@ -749,7 +754,7 @@ int main(int argc, char **argv) {
         SDDS_Bomb("unable to set up log output file");
 
       HourAdjust = startHour - startTime / 3600.0;
-      HourIOCAdjust = HourAdjust + EPOCH_OFFSET / 3600.0 - timeZoneOffsetInHours;
+      HourIOCAdjust = HourAdjust + POSIX_TIME_AT_EPICS_EPOCH / 3600.0;
 
       theTime = getTimeInSecs();
       Hour = (theTime) / 3600.0 + HourAdjust;
@@ -833,8 +838,18 @@ int main(int argc, char **argv) {
 
 cleanup:
   if (logOpen) {
-    shuttingDown = 1;
+    PENDING_EVENT *pending;
+    /* Alarms that still wait for their related value get up to one second, and are then logged without it */
+    finishing = 1;
+    for (i = 0; i < 10 && pendingEvents; i++)
+      ca_pend_event(0.1);
     epicsMutexLock(logMutex);
+    while ((pending = pendingEvents)) {
+      removePendingEvent(pending);
+      logPendingEvent(pending, ca_message(ECA_TIMEOUT));
+      free(pending);
+    }
+    shuttingDown = 1;
     if ((alarmsOccurred || !updatePages) && !SDDS_UpdatePage(&logDataset, FLUSH_TABLE)) {
       SDDS_PrintErrors(stderr, SDDS_EXIT_PrintErrors | SDDS_VERBOSE_PrintErrors);
       exitCode = 1;
@@ -891,8 +906,12 @@ void LogUnconnectedEvents(void) {
       fprintf(stderr, "Warning: the following channel did not connect: %s\n",
               controlName);
       /* log this "event" as a TIMEOUT with INVALID status */
+      epicsMutexLock(logMutex);
       LogEventToFile(i, chInfo[i].lastChangeTime, Hour, Hour, theTime - startTime,
                      TIMEOUT_ALARM, INVALID_ALARM, "");
+      chInfo[i].lastSeverity = INVALID_ALARM;
+      chInfo[i].lastStatus = TIMEOUT_ALARM;
+      epicsMutexUnlock(logMutex);
     }
     {
       char *relatedControlName;
@@ -906,8 +925,12 @@ void LogUnconnectedEvents(void) {
       if (relatedControlName && !relatedIsSame && ca_state(chInfo[i].relatedChannelID) != cs_conn) {
         fprintf(stderr, "Warning: the following channel did not connect: %s\n",
                 controlName);
+        epicsMutexLock(logMutex);
         LogEventToFile(i, theTime, Hour, Hour, theTime - startTime,
                        TIMEOUT_ALARM, INVALID_ALARM, relatedControlName);
+        chInfo[i].lastSeverity = INVALID_ALARM;
+        chInfo[i].lastStatus = TIMEOUT_ALARM;
+        epicsMutexUnlock(logMutex);
       }
     }
   }
@@ -967,7 +990,7 @@ void EventHandler(struct event_handler_args event) {
   long lastRow;
   short lastSeverity, lastStatus;
 
-  if (shuttingDown)
+  if (finishing)
     return;
 
   if (event.status != ECA_NORMAL || !event.dbr) {
@@ -1039,6 +1062,11 @@ void EventHandler(struct event_handler_args event) {
   } else if (outputMode & REQSEVERITYCHANGE) {
     logEvent = lastSeverity != severityIndex;
   }
+  /* The next alarm is compared with this one, which may still wait for its related value then */
+  epicsMutexLock(logMutex);
+  chInfo[index].lastSeverity = severityIndex;
+  chInfo[index].lastStatus = statusIndex;
+  epicsMutexUnlock(logMutex);
   if (logEvent) {
 #ifdef DEBUG
     fprintf(stderr, "event is being logged.\n");
@@ -1047,6 +1075,7 @@ void EventHandler(struct event_handler_args event) {
       /* save values pertinent to this alarm.
        */
       long status;
+      PENDING_EVENT **link;
       PENDING_EVENT *pending = (PENDING_EVENT *)malloc(sizeof(*pending));
       if (!pending) {
         LogEventToFile(index, theTime, Hour, HourIOC,
@@ -1054,6 +1083,7 @@ void EventHandler(struct event_handler_args event) {
                        "allocation failure for related value");
         return;
       }
+      pending->next = NULL;
       pending->index = index;
       pending->theTime = theTime;
       pending->Hour = Hour;
@@ -1062,6 +1092,9 @@ void EventHandler(struct event_handler_args event) {
       pending->statusIndex = statusIndex;
       pending->severityIndex = severityIndex;
       epicsMutexLock(logMutex);
+      for (link = &pendingEvents; *link; link = &(*link)->next)
+        ;
+      *link = pending;
       chInfo[index].logPending++;
       epicsMutexUnlock(logMutex);
       /* set up a callback to get the related value and write it out */
@@ -1070,14 +1103,14 @@ void EventHandler(struct event_handler_args event) {
         fprintf(stderr, "warning: unable to establish callback for control name %s (related value for %s): %s\n",
                 chInfo[index].relatedControlName, chInfo[index].controlName,
                 ca_message(status));
-        LogEventToFile(index, theTime, Hour, HourIOC,
-                       theTime - chInfo[index].lastChangeTime, statusIndex, severityIndex,
-                       (char *)ca_message(status));
         epicsMutexLock(logMutex);
-        if (chInfo[index].logPending > 0)
-          chInfo[index].logPending--;
+        /* The end of the run logs and frees what is in the list */
+        if (!shuttingDown) {
+          removePendingEvent(pending);
+          logPendingEvent(pending, ca_message(status));
+          free(pending);
+        }
         epicsMutexUnlock(logMutex);
-        free(pending);
       }
 #ifdef DEBUG
       fprintf(stderr, "Callback set up for related value\n");
@@ -1120,43 +1153,56 @@ void EventHandler(struct event_handler_args event) {
                        chInfo[index].relatedControlName ? (char *)(dbrValue->value) : NULL);
       }
     }
-  } else {
-    epicsMutexLock(logMutex);
-    chInfo[index].lastSeverity = severityIndex;
-    chInfo[index].lastStatus = statusIndex;
-    epicsMutexUnlock(logMutex);
   }
 }
 
+/**
+ * @brief Takes an alarm out of the list of those that wait for their related value. logMutex must be locked.
+ */
+static void removePendingEvent(PENDING_EVENT *pending) {
+  PENDING_EVENT **link = &pendingEvents;
+  while (*link && *link != pending)
+    link = &(*link)->next;
+  if (*link) {
+    *link = pending->next;
+    chInfo[pending->index].logPending--;
+  }
+}
+
+static void logPendingEvent(PENDING_EVENT *pending, const char *relatedValueString) {
+  LogEventToFile(pending->index, pending->theTime, pending->Hour, pending->HourIOC,
+                 pending->duration, pending->statusIndex, pending->severityIndex,
+                 (char *)relatedValueString);
+}
+
+/**
+ * @brief Channel Access callback with the related value of an alarm.
+ *
+ * If the value cannot be read, the alarm is logged with the reason in its place.
+ */
 void RelatedValueEventHandler(struct event_handler_args event) {
-  long index;
-  PENDING_EVENT *pending;
-  if (shuttingDown)
-    return;
-  if (event.status != ECA_NORMAL || !event.dbr)
-    return;
-  pending = (PENDING_EVENT *)event.usr;
-  index = pending->index;
-#ifdef DEBUG
-  fprintf(stderr, "RelatedValueEventHandler called with index %ld\n", index);
-#endif
-  LogEventToFile(index, pending->theTime, pending->Hour, pending->HourIOC,
-                 pending->duration,
-                 pending->statusIndex, pending->severityIndex,
-                 (char *)(event.dbr));
+  PENDING_EVENT *pending = (PENDING_EVENT *)event.usr;
+
   epicsMutexLock(logMutex);
-  if (chInfo[index].logPending > 0)
-    chInfo[index].logPending--;
+  /* The end of the run logs and frees the alarms that still wait */
+  if (!shuttingDown) {
+#ifdef DEBUG
+    fprintf(stderr, "RelatedValueEventHandler called with index %ld\n", pending->index);
+#endif
+    removePendingEvent(pending);
+    logPendingEvent(pending, event.status == ECA_NORMAL && event.dbr ? (const char *)event.dbr : ca_message(event.status));
+    free(pending);
+  }
   epicsMutexUnlock(logMutex);
-  free(pending);
-  return;
 }
 
 void LogEventToFile(long index, double theTime, double Hour, double HourIOC, double duration,
                     short statusIndex, short severityIndex, char *relatedValueString) {
-  if (shuttingDown)
-    return;
   epicsMutexLock(logMutex);
+  if (shuttingDown) {
+    epicsMutexUnlock(logMutex);
+    return;
+  }
   alarmsOccurred = 1;
   while (logfileRows - 2 < logfileRow - logfileRowsWritten) {
 #ifdef DEBUGSDDS
@@ -1208,8 +1254,6 @@ void LogEventToFile(long index, double theTime, double Hour, double HourIOC, dou
   }
   chInfo[index].lastChangeTime = theTime;
   chInfo[index].lastRow = logfileRow;
-  chInfo[index].lastSeverity = severityIndex;
-  chInfo[index].lastStatus = statusIndex;
   logfileRow++;
   epicsMutexUnlock(logMutex);
 }
@@ -1227,6 +1271,7 @@ long InitiateConnections(char **cName, char **relatedName, char **description, i
   for (i = 0; i < cNames; i++) {
     chInfo[i].lastRow = -2;      /* indicates no data logged yet for this channel */
     chInfo[i].lastSeverity = -1; /* invalid severity code--indicates no callbacks yet for this channel */
+    chInfo[i].lastStatus = -1;
     chInfo[i].controlName = cName[i];
     if (description)
       chInfo[i].description = description[i];

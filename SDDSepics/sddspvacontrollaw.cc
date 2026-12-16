@@ -31,6 +31,7 @@
 #include "sddsInput.h"
 #include "scan.h"
 #include "matlib.h"
+#include "pvaThreadSleep.h"
 #include <cadef.h>
 
 #include <libruncontrol.h>
@@ -1829,65 +1830,58 @@ long setPVs(char **PVs, double *value, CHANNEL_INFO *channelInfo, PVA_OVERALL *p
 #endif
 }
 
+/**
+ * @brief Runs the command of -postChangeExecution.
+ *
+ * Only the first line that the command prints is checked. On Windows, this is only its standard error output.
+ *
+ * @return 0 on success, 1 if the command could not be run or if it returned an error message.
+ */
 long runPostChangeExec(char *script, CONTROL_NAME *control, long verbose) {
-  FILE *handle;
+  FILE *output;
   char message[1024];
   char *setCommd = NULL;
+  long failed = 0;
 #ifdef _WIN32
-  FILE *f_tmp, *f_tmp1;
-  char *tmpfile, *tmpComm;
-  tmpfile = tmpComm = NULL;
+  char *tmpfile = NULL;
+
+  cp_str(&tmpfile, tmpname(NULL));
+  setCommd = (char *)SDDS_Malloc(sizeof(char) * (strlen(script) + strlen(tmpfile) + 25));
+#else
+  setCommd = (char *)SDDS_Malloc(sizeof(char) * (strlen(script) + 25));
 #endif
-
-  handle = NULL;
-
-  setCommd = (char*)SDDS_Realloc(setCommd, sizeof(char) * (strlen(script) + 25));
   strcpy(setCommd, script);
   if (verbose)
     fprintf(stderr, "running post change command %s\n", setCommd);
 #ifdef _WIN32
-  cp_str(&tmpfile, tmpname(NULL));
   strcat(setCommd, " 2> ");
   strcat(setCommd, tmpfile);
   system(setCommd);
-  if (!(f_tmp1 = fopen(tmpfile, "r"))) {
-    fclose(f_tmp1);
-    fprintf(stderr, "Error, can not open tmpfile");
-    return 1;
-  }
-  if (fgets(message, sizeof(message), f_tmp1)) {
-    if (strlen(message) && wild_match(message, (char*)"*error*")) {
-      fprintf(stderr, "error message: %s\n", message);
-      return 1;
-    }
-    fclose(f_tmp1);
-    tmpComm = (char*)malloc(sizeof(char) * (strlen(tmpfile) + 20));
-    cp_str(&tmpComm, "rm -f ");
-    strcat(tmpComm, tmpfile);
-    system(tmpComm);
-    free(tmpComm);
-    free(tmpfile);
-    tmpComm = tmpfile = NULL;
-  }
+  output = fopen(tmpfile, "r");
 #else
   strcat(setCommd, " 2> /dev/stdout");
-  handle = popen(setCommd, "r");
-  free(setCommd);
-  if (handle == NULL) {
-    fprintf(stderr, "Error: popen call failed");
-    return 1;
-  }
-  if (!feof(handle)) {
-    if (fgets(message, sizeof(message), handle)) {
-      if (strlen(message) && wild_match(message, (char*)"*error*")) {
-        fprintf(stderr, "error message from varScript: %s\n", message);
-        return 1;
-      }
-    }
-  }
-  pclose(handle);
+  output = popen(setCommd, "r");
 #endif
-  return 0;
+  free(setCommd);
+  if (!output) {
+    fprintf(stderr, "Error: unable to run the post change command or to read its messages\n");
+    failed = 1;
+  } else {
+    if (fgets(message, sizeof(message), output) && wild_match(message, (char *)"*error*")) {
+      fprintf(stderr, "error message from the post change command: %s\n", message);
+      failed = 1;
+    }
+#ifdef _WIN32
+    fclose(output);
+#else
+    pclose(output);
+#endif
+  }
+#ifdef _WIN32
+  remove(tmpfile);
+  free(tmpfile);
+#endif
+  return failed;
 }
 
 
@@ -8109,15 +8103,6 @@ void FreeEverything(void) {
   delete sddscontrollawGlobal;
   sddscontrollawGlobal = NULL;
 }
-
-#if defined(_WIN32)
-#  include <thread>
-#  include <chrono>
-int nanosleep(const struct timespec *req, struct timespec *rem) {
-  std::this_thread::sleep_for(std::chrono::seconds(req->tv_sec) + std::chrono::nanoseconds(req->tv_nsec));
-  return (0);
-}
-#endif
 
 long pvaThreadSleep(long double seconds) {
   struct timespec delayTime;

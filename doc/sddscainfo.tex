@@ -49,7 +49,7 @@ usage: sddscainfo [<inputfile>] [<outputfile>]
     \verb|withStorageType| to include the storage type.
   \item {\tt -makeSCRInput} --- write an input file for \progref{sddspvasaverestore}.
   \item {\tt -verbose} --- print PV metadata to the terminal.
-  \item {\tt -pendIOTime=<seconds>} --- time to wait for PVA and CA operations (default 0.5 s).
+  \item {\tt -pendIOTime=<seconds>} --- time to wait for PVA and CA operations (default 0.5 s). PVs that are read with PVAccess have at least 5~s to answer once they are connected.
 \end{itemize}
 
 \item \textbf{see also:}

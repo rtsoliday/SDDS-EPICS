@@ -48,7 +48,7 @@ usage: cavget [-list=<string>[=<value>][,<string>[=<value>]...]]
   \item {\tt -embrace} --- Surround output with given start and end strings.
   \item {\tt -cavputForm} --- Format output suitable for input to \verb+cavput+.
   \item {\tt -statistics} --- Compute statistics over repeated readings.
-  \item {\tt -pendIoTime} --- Maximum time to wait for connections.
+  \item {\tt -pendIoTime} --- Maximum time to wait for connections. PVs that are read with PVAccess have at least 5~s to answer once they are connected.
   \item {\tt -dryRun} --- List PV names without fetching values.
   \item {\tt -repeat} --- Take multiple readings with optional pause.
   \item {\tt -numerical} --- Use numerical values for enumerations.

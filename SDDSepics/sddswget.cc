@@ -50,6 +50,7 @@
 #include "sddsInput.h"
 #include "SDDSepics.h"
 #if (EPICS_VERSION > 3)
+#  include "pvaSDDS.h"
 #  include "pvaWaveform.h"
 #endif
 
@@ -123,7 +124,10 @@ long ProcessWgetInputData(char ***readbackPV, long *readbacks,
                           long **rows, char *inputFile, char *outputFile);
 long GetWaveformsDataType(long *biggestDataType, long **dataType, char **waveformPV, long waveforms, double pendIOtime);
 #if (EPICS_VERSION > 3)
-long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms, epics::pvData::PVStructurePtr pvStructurePtr);
+bool ReadWaveformsPVA(const epics::pvaClient::PvaClientChannelArray &channels, char **waveformPV, double limit,
+                      std::vector<epics::pvData::PVFieldPtr> &values);
+long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms,
+                             const std::vector<epics::pvData::PVFieldPtr> &values);
 #endif
 
 int main(int argc, char **argv) {
@@ -151,11 +155,7 @@ int main(int argc, char **argv) {
   epics::pvaClient::PvaClientPtr pvaClientPtr;
   epics::pvaClient::PvaClientMultiChannelPtr pvaClientMultiChannelPtr;
   epics::pvData::Status status;
-  epics::pvaClient::PvaClientNTMultiGetPtr pvaClientNTMultiGetPtr;
-  epics::pvaClient::PvaClientNTMultiDataPtr pvaClientNTMultiDataPtr;
-  epics::pvData::PVStructurePtr pvStructurePtr;
-  epics::pvData::PVUnionArrayPtr pvUnionArrayPtr;
-  epics::pvData::PVUnionArray::const_svector pvUnionArrayVector;
+  std::vector<epics::pvData::PVFieldPtr> pvaValues;
 #endif
 
   SDDS_RegisterProgramName(argv[0]);
@@ -332,13 +332,11 @@ int main(int argc, char **argv) {
       return (1);
     }
 
-    //Get data from PVs and return a PVStructure
-    pvaClientNTMultiGetPtr = pvaClientMultiChannelPtr->createNTGet();
-    pvaClientNTMultiGetPtr->get();
-    pvaClientNTMultiDataPtr = pvaClientNTMultiGetPtr->getData();
-    pvStructurePtr = pvaClientNTMultiDataPtr->getNTMultiChannel()->getPVStructure();
+    //Get data from PVs
+    if (!ReadWaveformsPVA(pvaClientMultiChannelPtr->getPvaClientChannelArray(), waveformPV, GetAnswerTimeLimit(pendIOtime), pvaValues))
+      return (1);
 
-    GetWaveformsDataTypePVA(&biggestDatatype, &dataType, waveformPV, waveforms, pvStructurePtr);
+    GetWaveformsDataTypePVA(&biggestDatatype, &dataType, waveformPV, waveforms, pvaValues);
 #else
     fprintf(stderr, "-provider=pva is only available with newer versions of EPICS\n");
     return (1);
@@ -361,10 +359,8 @@ int main(int argc, char **argv) {
 
   if (providerMode == PROVIDER_PVA) {
 #if (EPICS_VERSION > 3)
-    pvUnionArrayPtr = pvStructurePtr->getSubField<epics::pvData::PVUnionArray>("value");
-    pvUnionArrayVector = pvUnionArrayPtr->view();
     for (long ii = 0; ii < waveforms; ii++) {
-      epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(pvUnionArrayVector[ii], waveformPV[ii]);
+      epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(pvaValues[ii], waveformPV[ii]);
       if (!array || array->getLength() > LONG_MAX)
         return 1;
       waveformLength[ii] = array->getLength();
@@ -789,15 +785,65 @@ long GetWaveformsDataType(long *biggestDataType, long **dataType, char **wavefor
 }
 
 #if (EPICS_VERSION > 3)
-long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms, epics::pvData::PVStructurePtr pvStructurePtr) {
-  epics::pvData::PVUnionArrayPtr values = pvStructurePtr->getSubField<epics::pvData::PVUnionArray>("value");
-  if (!values || values->getLength() != static_cast<size_t>(waveforms))
-    SDDS_Bomb((char *)"invalid PVA multi-channel waveform response");
-  epics::pvData::PVUnionArray::const_svector arrays = values->view();
+/**
+ * @brief Read the value fields of all waveforms.
+ *
+ * PvaClientNTMultiGet would wait forever for an answer that was lost together with the connection.
+ *
+ * @param channels The connected channels.
+ * @param waveformPV The names of the PVs.
+ * @param limit Time limit in seconds.
+ * @param values The value fields. A PV without this field gets an empty pointer.
+ * @return false if a PV did not answer. These PVs are reported.
+ */
+bool ReadWaveformsPVA(const epics::pvaClient::PvaClientChannelArray &channels, char **waveformPV, double limit,
+                      std::vector<epics::pvData::PVFieldPtr> &values) {
+  std::vector<epics::pvaClient::PvaClientGetPtr> gets(channels.size());
+  std::vector<PVAAnswersPtr> answers(channels.size());
+  std::vector<bool> answered(channels.size(), true);
+  bool complete = true;
+  epicsUInt64 start = epicsMonotonicGet();
+
+  values.assign(channels.size(), epics::pvData::PVFieldPtr());
+  /* The first request of a get connects it, the second one reads the values. */
+  for (int reading = 0; reading < 2; reading++) {
+    for (size_t i = 0; i < channels.size(); i++) {
+      try {
+        if (!reading) {
+          gets[i] = channels[i]->createGet();
+          answers[i].reset(new PVAAnswers(channels[i]));
+          gets[i]->setRequester(answers[i]);
+          answers[i]->issueConnect(*gets[i]);
+        } else if (answered[i]) {
+          answers[i]->issue(*gets[i], &epics::pvaClient::PvaClientGet::issueGet);
+        }
+      } catch (std::exception &) {
+        answered[i] = false; /* the connection has just ended */
+      }
+    }
+    for (size_t i = 0; i < channels.size(); i++)
+      answered[i] = answered[i] && answers[i]->wait(start, limit) && answers[i]->getStatus().isSuccess();
+  }
+  for (size_t i = 0; i < channels.size(); i++) {
+    epics::pvData::PVStructurePtr structure;
+    if (answered[i])
+      structure = answers[i]->getStructure();
+    if (structure) {
+      values[i] = structure->getSubField("value");
+    } else {
+      fprintf(stderr, "error: %s did not respond to the \"get\" request\n", waveformPV[i]);
+      complete = false;
+    }
+  }
+  return complete;
+}
+
+long GetWaveformsDataTypePVA(long *biggestDataType, long **dataType, char **waveformPV, long waveforms,
+                             const std::vector<epics::pvData::PVFieldPtr> &values) {
   std::vector<epics::pvData::ScalarType> elementTypes(waveforms);
   bool stringType = false, numericType = false;
   for (long i = 0; i < waveforms; i++) {
-    epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(arrays[i], waveformPV[i]);
+    epics::pvData::PVScalarArrayPtr array = waveformArrayPVA(values[i], waveformPV[i]);
     if (!array)
       exit(1);
     elementTypes[i] = array->getScalarArray()->getElementType();

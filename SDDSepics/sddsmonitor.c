@@ -2563,7 +2563,7 @@ long IsGlitch(double value, double baseline, unsigned long flags,
     break;
   }
 
-  if (((flags & GLITCH_FRACTION) && diff / (baseline + 1e-300) > fraction) ||
+  if (((flags & GLITCH_FRACTION) && diff / (fabs(baseline) + 1e-300) > fraction) ||
       ((flags & GLITCH_DELTA) && diff > delta)) {
     return (1);
   }

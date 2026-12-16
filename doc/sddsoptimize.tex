@@ -167,7 +167,8 @@ Also two more columns and two parameters are defined:
   \item {\tt -measFile=<file>} --- Specifies the measurement file.
   \item {\tt -knobFiles=<file1>[,<file2>...]} --- List of knob definition files.
   \item {\tt -measScript=<script>} --- Script for measuring PVs.
-  \item {\tt -varScript=<script>} --- Script for setting setpoint PVs or tags.
+  \item {\tt -varScript=<script>} --- Script for setting setpoint PVs or tags. At the end it is
+        called once more with the best values.
   \item {\tt -restartFile=<file>} --- Save optimized values for later use as {\tt -varFile}.
         The value of a knob is relative to the present values of its PVs. Once the PVs have their
         best values, the knob is therefore 0 in this file, and its limits are shifted by the same
@@ -191,6 +192,17 @@ Also two more columns and two parameters are defined:
   \item {\tt -runControlDescription} --- Specifies a runControl PV description record.
   \item {\tt -testValues=file=<file>[,limit=<count>]} --- Enforce temporary feedback limits.
 \end{itemize}
+
+\item \textbf{early end:}\par
+If the program ends before the optimization is complete, for example because the tests of
+{\tt -testValues} fail, a process variable cannot be read or set, or run control aborts the run, it
+returns the process variables to the values with the best result so far. If nothing was measured yet,
+they get the values from before the run. With {\tt -varScript} these are not known, and the script is
+called with the initial values of the {\tt -varFile} file instead. Knobs with a {\tt StepSize} are moved in
+steps. A message on the standard error output tells which values are set, and names each process
+variable that could not be set. The last trial values remain if the program is killed or crashes, and on
+Windows also if it is interrupted a second time before it has stopped.
+
 \item \textbf{see also:}
 \begin{itemize}
   \item \progref{sddsexperiment}
