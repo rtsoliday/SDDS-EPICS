@@ -170,7 +170,9 @@ Also two more columns and two parameters are defined:
   \item {\tt -knobFiles=<file1>[,<file2>...]} --- List of knob definition files.
   \item {\tt -measScript=<script>} --- Script for measuring PVs. The first line of its output is the measured
         value. If this line has the word ``error'' or is not a number, the output is printed, the
-        variables return to their best values so far, and the program ends with status 1.
+        variables return to their best values so far, and the program ends with status 1. The same
+        happens if the script ends with a nonzero exit status or by a signal, even if it printed a number.
+        A shell script has the exit status of its last command.
   \item {\tt -varScript=<script>} --- Script for setting setpoint PVs or tags. At the end it is
         called once more with the best values. A nonzero exit status, signal or
         reported error stops the run even when the command produces no other output.

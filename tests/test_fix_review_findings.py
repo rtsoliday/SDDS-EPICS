@@ -1,9 +1,10 @@
 """Faults that the review of the changes of December 2026 found.
 
 Covers values that could be saved or sent before the checks for exact integers and waveform
-types, the exit status of a restore that is not complete, sumSignalLifetime after a beam loss,
-rows that loggers lost when run control ended them or when they continued a file, SleepTime
-and -advance of the feedforward programs, and the end of sddsoptimize after a bad measurement.
+types, the exit status of a put or a restore that is not complete, sumSignalLifetime after a
+beam loss, rows that loggers lost when run control ended them or when they continued a file,
+SleepTime and -advance of the feedforward programs, and the end of sddsoptimize after a bad
+measurement.
 """
 
 from __future__ import annotations
@@ -166,6 +167,52 @@ def test_native_float_is_restored(ioc, tmp_path):
   ioc.put("one", "5")
   ioc.run("sddspvasaverestore", output, "-restore", "-pendIOTime=3")
   assert ioc.value("one") == pytest.approx(352055008, rel=1e-6)
+
+
+# --- cavput with PVs that cannot be set --------------------------------------------------------
+
+@pytest.mark.parametrize("provider", ["ca", "pva"])
+@pytest.mark.parametrize("names", [("absent", "double"), ("double", "absent"), ("absent",)], ids=["first", "last", "alone"])
+def test_cavput_reports_a_pv_that_is_not_connected(ioc, provider, names):
+  """The exit status was 0."""
+  ioc.put("double", 1)
+  for value, options, status in ((9, (), 1), (8, ("-blunderAhead",), 0)):
+    result = ioc.run("cavput", "-list=" + ",".join(f"{ioc.pv(name)}={value}" for name in names), f"-provider={provider}",
+                     "-pendIoTime=1", *options, check=False)
+    assert result.returncode == status, _text(result)
+    assert result.stderr.count("not connected") == 1 and ioc.pv("absent") in result.stderr, _text(result)
+    assert ioc.value("double") == (value if "double" in names else 1)
+
+
+@pytest.mark.parametrize("option", ["-ramp=steps=2,pause=0", "-deltaMode"])
+def test_cavput_does_not_start_a_ramp_without_all_pvs(ioc, option):
+  ioc.put("double", 1)
+  values = f"-list={ioc.pv('double')}=4,{ioc.pv('absent')}=4"
+  assert ioc.run("cavput", values, option, "-pendIoTime=1", check=False).returncode == 1
+  assert ioc.value("double") == 1
+  ioc.run("cavput", values, option, "-pendIoTime=1", "-blunderAhead=silently")
+  assert ioc.value("double") == (5 if "delta" in option else 4)
+
+
+def test_cavput_char_array_sets_the_connected_pvs(ioc):
+  """On Windows nothing was set, also not with -blunderAhead. On other systems the exit status was 0."""
+  for text, options, status in (("one", (), 1), ("two", ("-blunderAhead=silently",), 0)):
+    ioc.put("double", 1)
+    result = ioc.run("cavput", "-charArray", f"-list={ioc.pv('absent')}=1,{ioc.pv('waveCHAR')}={text},{ioc.pv('double')}=6",
+                     "-pendIoTime=1", *options, check=False)
+    assert result.returncode == status, _text(result)
+    assert ("not connected" in result.stderr) == (status == 1), _text(result)
+    assert _elements(ioc, ioc.pv("waveCHAR"))[:3] == [ord(letter) for letter in text]
+    assert ioc.value("double") == 6
+
+
+@pytest.mark.parametrize("option,expected", [((), 3), (("-deltaMode",), 1)], ids=["put", "delta"])
+def test_cavput_reports_a_pv_that_cannot_be_read(ioc, option, expected):
+  """The program reads each PV before the put. A PV without an answer was left out, with exit status 0."""
+  ioc.put("double", 1)
+  result = ioc.run("cavput", f"-list={ioc.pv('secret')}=3,{ioc.pv('double')}=3", "-pendIoTime=1", *option, check=False)
+  assert result.returncode == 1 and ioc.pv("secret") in result.stderr, _text(result)
+  assert ioc.value("double") == expected
 
 
 # --- Restores that are not complete ---------------------------------------------------------------
@@ -487,7 +534,9 @@ def test_feedforward_advance_after_a_failed_test(ioc, tmp_path, program):
 
 @pytest.mark.parametrize("last,message", [
   ("print('ERROR: no beam', file=sys.stderr); print('details', file=sys.stderr)", "details"),
-  ("print('no number', file=sys.stderr)", "no number"), ("pass", "empty output")], ids=["error", "text", "nothing"])
+  ("print('no number', file=sys.stderr)", "no number"), ("pass", "empty output"),
+  # 0 would be the best value so far.
+  ("print(0, file=sys.stderr); sys.exit(2)", "measScript did not exit successfully")], ids=["error", "text", "nothing", "status"])
 def test_optimizer_returns_to_the_best_values_if_the_measurement_fails(ioc, tmp_path, monkeypatch, last, message):
   """The program read from a file that was closed, and crashed with the last trial value on the PV."""
   ioc.reset(5)

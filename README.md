@@ -276,6 +276,13 @@ Advanced Photon Source.
   stopped with an error.
 - `sddscontrollaw` and `sddspvacontrollaw` accept `-actionLimit=file=<filename>`
   together with `-searchPath`. Previously they stopped without a message.
+- [`cavput`](doc/cavput.tex) ends with exit status 1 if a PV is not connected or
+  its present value cannot be read. It still sets the other PVs, except with `-ramp`
+  or `-deltaMode`. Previously the status was 0. Scripts that expect this need
+  `-blunderAhead`. On Windows, `-charArray` now also sets the other PVs.
+- [`sddsoptimize`](doc/sddsoptimize.tex) stops and returns to the best values if
+  `-measScript` ends with a nonzero exit status. Previously it used a number that
+  the script had printed, also if the measurement had failed.
 
 ## Repository layout
 

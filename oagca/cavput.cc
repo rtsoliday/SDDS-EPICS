@@ -31,7 +31,7 @@
  * | `-ramp`         | Ramp to the target in more than one step; optional pause between steps (default 0.1s). |
  * | `-numerical`    | Force conversion to numeric mode.                                                             |
  * | `-charArray`    | Force string mode for array values.                                                           |
- * | `-blunderAhead` | Continue puts on errors; `silently` suppresses error messages.                                |
+ * | `-blunderAhead` | PVs that do not connect are no error; `silently` suppresses their messages.                   |
  * | `-dryRun`       | Display operations without performing I/O.                                                    |
  * | `-ezcaTiming`   | Obsolete; use `-pendIoTime` instead.                                                         |
  * | `-noGroups`     | Obsolete; no effect.                                                                           |
@@ -142,7 +142,9 @@ static char *USAGE = (char *)"cavput [-list=<string>[=<value>][,<string>[=<value
 -ramp           ramp to the value by given steps (default is 1) with given pause \n\
 		(default is 0.1 seconds) between steps. \n\
 -blunderAhead   specifies that the program should blunder ahead with all the\n\
-                puts it can do, even if some PVs don't connect.\n\
+                puts it can do, even if some PVs don't connect, and end\n\
+                with exit status 0.  Without it, the status is then 1. The\n\
+                other PVs are still set, except with -ramp or -deltaMode.\n\
 -provider       defaults to CA (channel access) calls.\n\n\
 Program by Michael Borland and Robert Soliday, ANL/APS (" EPICS_VERSION_STRING ", " __DATE__ ")\n";
 
@@ -187,11 +189,13 @@ static bool useDirectCACharArrayPath(PV_VALUE *PVvalue, long PVs, long providerM
 }
 
 /* Puts the values of the array PVs only. The scalar PVs are moved to the start of the list
-   and PVs is set to their number, so that they can be put in the usual way. */
-static long putCACharArrayValues(PV_VALUE *PVvalue, long &PVs, double pendIOTime,
+   and PVs is set to their number, so that they can be put in the usual way. The number of
+   PVs that are not connected is added to missing. */
+static long putCACharArrayValues(PV_VALUE *PVvalue, long &PVs, long &missing, double pendIOTime,
                                  unsigned long blunderAhead) {
   std::vector<chid> channels(PVs);
   long scalars = 0;
+  int status;
 
   ca_task_initialize();
   ca_add_exception_event(oag_ca_exception_handler, NULL);
@@ -205,8 +209,10 @@ static long putCACharArrayValues(PV_VALUE *PVvalue, long &PVs, double pendIOTime
       return 1;
     }
   }
-  if (ca_pend_io(pendIOTime) != ECA_NORMAL) {
-    fprintf(stderr, "error (cavput): one or more channels did not connect\n");
+  /* There is a timeout if a PV does not connect. The others are still set. */
+  status = ca_pend_io(pendIOTime);
+  if (status != ECA_NORMAL && status != ECA_TIMEOUT) {
+    fprintf(stderr, "error (cavput): unable to connect: %s\n", ca_message(status));
     ca_task_exit();
     return 1;
   }
@@ -215,10 +221,7 @@ static long putCACharArrayValues(PV_VALUE *PVvalue, long &PVs, double pendIOTime
     if (ca_state(channels[j]) != cs_conn) {
       if (!(blunderAhead & BLUNDER_SILENTLY))
         fprintf(stderr, "Channel not connected: %s\n", PVvalue[j].name);
-      if (!blunderAhead) {
-        ca_task_exit();
-        return 1;
-      }
+      missing++;
       continue;
     }
     if (ca_write_access(channels[j]) == 0)
@@ -261,6 +264,7 @@ int main(int argc, char **argv) {
   int32_t beginRange, endRange, rangeInterval, rampSteps;
   long dryRun;
   long PVs, j, i_arg, numerical, iramp;
+  long missing = 0; /* PVs that are not set, because they are not connected or do not answer */
   unsigned long blunderAhead;
   PV_VALUE *PVvalue;
   TERM_LIST *List;
@@ -441,7 +445,7 @@ int main(int argc, char **argv) {
   } else {
 #ifdef _WIN32
     if (charArray && useDirectCACharArrayPath(PVvalue, PVs, providerMode)) {
-      if (putCACharArrayValues(PVvalue, PVs, pendIOTime, blunderAhead))
+      if (putCACharArrayValues(PVvalue, PVs, missing, pendIOTime, blunderAhead))
         return EXIT_FAILURE;
     }
     if (PVs > 0) {
@@ -492,6 +496,14 @@ int main(int argc, char **argv) {
       if (GetPVAValues(&pva) == 1) {
         return (EXIT_FAILURE);
       }
+
+      //A connected PV that gave no value is also left out, and counts as not connected here.
+      for (j = 0; j < PVs; j++) {
+        if (!pva.isConnected[j])
+          missing++;
+      }
+      if (missing && !blunderAhead && (doRamp || deltaMode))
+        return (EXIT_FAILURE);
 
       //Do not allow ramp or delta modes for non-scalar data
       if (doRamp || deltaMode) {
@@ -603,7 +615,7 @@ int main(int argc, char **argv) {
       if (List)
         free(List);
       free_scanargs(&s_arg, argc);
-      return (EXIT_SUCCESS);
+      return (missing && !blunderAhead ? EXIT_FAILURE : EXIT_SUCCESS);
 #else
       ca_task_initialize();
       ca_add_exception_event(oag_ca_exception_handler, NULL);
@@ -684,6 +696,7 @@ int main(int argc, char **argv) {
           if (ca_state(channelID[j]) != cs_conn) {
             if (!(blunderAhead & BLUNDER_SILENTLY))
               fprintf(stderr, "Channel not connected: %s\n", PVvalue[j].name);
+            missing++;
             continue;
           }
 #ifdef DEBUG
@@ -820,7 +833,7 @@ int main(int argc, char **argv) {
   fprintf(stderr, "exiting main routine\n");
 #endif
 
-  return (EXIT_SUCCESS);
+  return (missing && !blunderAhead ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
 void oag_ca_exception_handler(struct exception_handler_args args) {

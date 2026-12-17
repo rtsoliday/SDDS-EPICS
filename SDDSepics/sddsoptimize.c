@@ -311,7 +311,8 @@ static char *USAGE2 = "       [-runControlDescription={string=<string>|parameter
             pauseBetweenReadings (double) parameters, which sets the converging limit, \n\
             number of averages and interval between two readings respectively. \n\
 -measScript user given script for measuring PVs. Either -measScript or -measFile is given\n\
-            for the measurement. \n\
+            for the measurement. The first line of its output is the measured value. \n\
+            It must end with exit status 0. \n\
 -restartFile user given filename for writing the optimized values into this file, which \n\
             could be used for the input of next optimization. The value of a knob is relative to the \n\
             present values of its PVs, so it is 0 in this file once the PVs have their best values, \n\
@@ -2021,6 +2022,7 @@ static long hasErrorMessage(const char *line) {
 double localfunc(double *pValue, long *invalid) {
   int i, nondigit = 0, sciFlag = 0, plusFlag = 0, minusFlag = 0, periodFlag = 0, caErrors = 0;
   long scriptError;
+  int scriptStatus;
 #ifdef _WIN32
   char *tmpfile;
 #endif
@@ -2174,7 +2176,7 @@ double localfunc(double *pValue, long *invalid) {
       fprintf(stdout, "Calling measure script: %s\n", comd);
       fflush(stdout);
     }
-    system(comd);
+    scriptStatus = system(comd);
     free(comd);
     if (!(handle = fopen(tmpfile, "r"))) {
       *invalid = 1;
@@ -2220,9 +2222,15 @@ double localfunc(double *pValue, long *invalid) {
     free(tmpfile);
     tmpfile = NULL;
 #else
-    pclose(handle);
+    scriptStatus = pclose(handle);
 #endif
-    if (scriptError) {
+    if (scriptStatus != 0) {
+      /* Also a number is not used, because the script may have failed before it was measured. */
+      fprintf(stderr, "Error: measScript did not exit successfully\n");
+      if (!scriptError && message[0])
+        fprintf(stderr, "measScript output: %s\n", message);
+    }
+    if (scriptError || scriptStatus != 0) {
       /* rc_interrupt_handler returns the variables to their best values */
       *invalid = 1;
       exit(1);

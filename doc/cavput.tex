@@ -13,6 +13,9 @@
   A FLOAT PV takes the nearest value that it can hold, except for an integer
   without a decimal point or exponent, which must be exact.
   A rejected value, missing reply or failed write gives exit status 1.
+  So does a PV that is not connected. It is reported, and the other PVs are still
+  set, unless {\tt -ramp} or {\tt -deltaMode} is given: then nothing is sent.
+  With {\tt -blunderAhead}, a PV that is not connected is no error.
   Other PVs may already have changed if the IOC refuses a request.
   A refusal behind a Channel Access gateway may go unnoticed.
 \item \textbf{examples:}
@@ -57,7 +60,8 @@ usage: cavput [-list=<string>[=<value>][,<string>[=<value>]...]]
   \item {\tt -numerical} --- Force conversion to numeric mode. An integer given for an
     enumerated PV is then a state number, even if a state label has the same text.
   \item {\tt -charArray} --- Use string mode for char array PVs. Scalar PVs in the list are set as without this option.
-  \item {\tt -blunderAhead} --- Continue puts even if some PVs fail to connect; \verb|silently| suppresses errors.
+  \item {\tt -blunderAhead} --- Set the PVs that are connected, also with {\tt -ramp} and {\tt -deltaMode}, and end with
+    exit status 0 even if others fail to connect; \verb|silently| suppresses the messages about them.
   \item {\tt -provider} --- Select Channel Access ({\tt ca}) or PVAccess ({\tt pva}).
   \item {\tt -ezcaTiming}, {\tt -noGroups} --- accepted for compatibility
     with older scripts but obsolete; \verb+-ezcaTiming+ should be replaced by
