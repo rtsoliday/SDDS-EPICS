@@ -100,6 +100,7 @@ def _lifetime(ioc, tmp_path, *options):
   source = _sdds(tmp_path / "input.sdds", [("ControlName", "string")], [((), [(ioc.pv("sum"),)])])
   ioc.put("lifetime", 0)
   ioc.put("sum", 1000)
+  ioc.put("period", 1000) # only injections give updates; an earlier test may have left a short period
   return [source, tmp_path / "lifetime.sdds", "-sumSuffix=sum", "-minimumBPMs=1", "-minimumSamples=10",
           f'-triggerPV={ioc.pv("trigger")}', f'-periodPV={ioc.pv("period")}', f'-lifetimePV={ioc.pv("lifetime")}',
           "-sampleInterval=0.05", "-stepThreshold=0", "-holdoff=0.3", "-guard=0.1", "-units=s",

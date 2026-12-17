@@ -6,6 +6,7 @@ the others, and a PV that is lost leaves a gap instead of a copy of its last val
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import time
@@ -216,7 +217,13 @@ def _inputs(ioc, tmp_path, band=0.5, **files):
   return names
 
 
-@pytest.mark.parametrize("precision", [(), ("-highTimePrecision",)], ids=["double", "long-double"])
+# SDDS does not write binary long double columns where they have no more digits than double, as on Apple silicon.
+needs_long_double = pytest.mark.skipif(ctypes.sizeof(ctypes.c_longdouble) == ctypes.sizeof(ctypes.c_double),
+                                       reason="-highTimePrecision needs a long double that is larger than double")
+
+
+@pytest.mark.parametrize("precision", [pytest.param((), id="double"),
+                                       pytest.param(("-highTimePrecision",), id="long-double", marks=needs_long_double)])
 def test_logger_averages_distinct_strobes(ioc, tmp_path, precision):
   """One strobe supplies just one sample, even before a row is ready."""
   ioc.put("integer", 100)
