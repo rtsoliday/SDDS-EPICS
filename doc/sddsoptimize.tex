@@ -174,8 +174,13 @@ Also two more columns and two parameters are defined:
         happens if the script ends with a nonzero exit status or by a signal, even if it printed a number.
         A shell script has the exit status of its last command.
   \item {\tt -varScript=<script>} --- Script for setting setpoint PVs or tags. At the end it is
-        called once more with the best values. A nonzero exit status, signal or
-        reported error stops the run even when the command produces no other output.
+        called once more with the best values. A nonzero exit status or a signal
+        stops the run, even if the script prints nothing. The run also stops if
+        any line starts with the word {\tt error}, ignoring case and leading
+        whitespace. For example, {\tt Error setting pv values} stops the run.
+        Messages such as {\tt 0 errors} and {\tt ErrorCount = 0} are accepted.
+        The program checks both standard output and standard error on POSIX
+        systems and only standard error on Windows.
   \item {\tt -restartFile=<file>} --- Save optimized values for later use as {\tt -varFile}.
         The value of a knob is relative to the present values of its PVs. Once the PVs have their
         best values, the knob is therefore 0 in this file, and its limits are shifted by the same

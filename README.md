@@ -11,6 +11,10 @@ Advanced Photon Source.
 
 ## Unreleased changes
 
+- [`sddsoptimize`](doc/sddsoptimize.tex) checks each `-varScript` output line
+  for the word `error` at the start, ignoring case and leading whitespace.
+  It now catches `Error setting pv values` and accepts `0 errors`. A nonzero
+  script exit status still stops the run.
 - [`sumSignalLifetime`](doc/sumSignalLifetime.tex) fits beam lifetime from
   BPM sum signals between injections. Each contributing BPM needs a valid
   reading and at least one fresh sample in the fit since the previous check.

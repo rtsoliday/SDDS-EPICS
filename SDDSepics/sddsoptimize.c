@@ -319,6 +319,8 @@ static char *USAGE2 = "       [-runControlDescription={string=<string>|parameter
             and the limits of the knob are shifted accordingly. \n\
 -varScript  user given script for setting setpoint PVs. Must take arguments -tagList and\n\
             -valueList. At the end it is called once more with the best values. \n\
+            A nonzero exit status or a line starting with the word error (ignoring\n\
+            case and leading whitespace) stops the run. Windows checks stderr only.\n\
 -simplex    Give parameters of the simplex optimization. Each start or restart allows \n\
             <nCycles> cycles with up to <nEvals> evaluations of the function.  Defaults \n\
             are 1 restarts, 1 cycles, and 100 evaluations (iterations). \n\
@@ -1922,12 +1924,39 @@ long getMeasurementData(READBACK_NAME *readback, char *inputFile, unsigned long 
 }
 
 /**
+ * @brief Check each setter line for the initial word "error" and drain the pipe.
+ *
+ * Limit the diagnostic length without treating a long line as several messages.
+ */
+static long varScriptReportedError(FILE *output) {
+  char message[1024];
+  size_t length = 0;
+  int ch;
+  long failed = 0;
+
+  do {
+    ch = fgetc(output);
+    if (ch == '\n' || ch == EOF) {
+      message[length] = '\0';
+      if (length >= 5 && strncasecmp(message, "error", 5) == 0 &&
+          !isalnum((unsigned char)message[5]) && message[5] != '_') {
+        fprintf(stderr, "error message from varScript: %s\n", message);
+        failed = 1;
+      }
+      length = 0;
+    } else if (length < sizeof(message) - 1 && (length || !isspace(ch)))
+      message[length++] = (char)ch;
+  } while (ch != EOF);
+  return failed || ferror(output);
+}
+
+/**
  * @brief Runs the varScript with one value for each variable.
  *
  * @return 1 on success, 0 if the script could not be run or returned an error message.
  */
 static long runVarScript(double *pValue) {
-  char valueStr[100], message[1024], *setCommd;
+  char valueStr[100], *setCommd;
   long i, ok = 1, totalLength = 0;
   int status;
   FILE *output;
@@ -1980,14 +2009,7 @@ static long runVarScript(double *pValue) {
     fprintf(stderr, "Error: unable to run the varScript or to read its messages\n");
     ok = 0;
   } else {
-    /* Drain the pipe before waiting, even if the command has already reported an error. */
-    while (fgets(message, sizeof(message), output)) {
-      if (wild_match(message, "*error*")) {
-        fprintf(stderr, "error message from varScript: %s\n", message);
-        ok = 0;
-      }
-    }
-    if (ferror(output))
+    if (varScriptReportedError(output))
       ok = 0;
 #ifdef _WIN32
     fclose(output);

@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from conftest import _command_arguments, _executable
+from conftest import _command_arguments, _executable, _invoke
 from test_fix_final_values import ioc, server
 from test_fix_setpoints import _matrix, control_programs
 from test_fix_unsafe_values import _eventually, _sdds, run_control
+from test_rampload import _isolated_ca_environment
 from test_release_workflows import _running
 
 # Programs that hang are stopped after this time.
@@ -122,6 +125,38 @@ def _tests(tmp_path, pv, maximum, limit=1):
 SIMPLEX = "-simplex=restarts=1,cycles=1,evaluations=40"
 
 
+def _optimizer_script(*args):
+  helper = Path(__file__).with_name("optimizer_script.py")
+  command = _command_arguments([sys.executable, str(helper), *args])
+  return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+
+
+@pytest.mark.parametrize("message,stream,status,diagnostic", [
+  pytest.param("Error setting pv values\n", "stderr", 0, True, id="par-setter"),
+  pytest.param("progress\n \tErRoR: failed\n", "stderr", 0, True, id="later-indented-line"),
+  pytest.param("error (cavput): connection failed\n", "stderr", 0, True, id="lowercase"),
+  pytest.param("ERROR", "stderr", 0, True, id="no-final-newline"),
+  pytest.param("0 errors\nno error reported\n", "stderr", 0, False, id="summary"),
+  pytest.param("ErrorCount = 0\nerror_code=0\nerror2\n", "stderr", 0, False, id="identifiers"),
+  pytest.param("x" * 1023 + "error: mid-line\n", "stderr", 0, False, id="long-line"),
+  pytest.param(" " * 1021 + "error: failed\n", "stderr", 0, True, id="split-word"),
+  pytest.param("0 errors\n", "stderr", 2, False, id="failed-exit"),
+  pytest.param("Error: on stdout\n", "stdout", 0, os.name != "nt", id="stdout"),
+])
+def test_optimizer_setter_diagnostics(tmp_path, message, stream, status, diagnostic):
+  """A setter can fail by exit status or by starting a line with the word error."""
+  report = tmp_path / "message.txt"
+  report.write_text(message)
+  setter = _optimizer_script("report", str(report), stream, str(status))
+  result = _invoke([str(_executable("sddsoptimize")), f"-varFile={_variables(tmp_path, 'KNOB', 5, 1)}",
+                    f"-varScript={setter}", f"-measScript={_optimizer_script()}",
+                    "-1dscan=evaluations=15,cycles=1,divisions=2", "-target=1", "-tolerance=1e-6"],
+                   _isolated_ca_environment(), timeout=LIMIT)
+  assert result.returncode == int(diagnostic or status != 0), result.stdout + result.stderr
+  assert ("error message from varScript" in result.stderr) == diagnostic, result.stderr
+  assert ("varScript did not exit successfully" in result.stderr) == (status != 0), result.stderr
+
+
 def test_optimizer_returns_to_the_best_values_if_tests_fail(ioc, tmp_path):
   """The best value is 20, but above 12 the tests fail."""
   ioc.reset(5)
@@ -204,14 +239,9 @@ def test_optimizer_returns_to_the_best_values_if_run_control_aborts(ioc, run_con
 
 def _script(ioc, tmp_path):
   """A varScript for the PV move. It notes each value in a file."""
-  script, notes = tmp_path / "set.py", tmp_path / "set.txt"
-  cavput, pv = _command_arguments([str(_executable("cavput")), ioc.pv("move")])
-  script.write_text(
-    "import subprocess, sys\n"
-    "value = float(sys.argv[sys.argv.index('-valueList') + 1])\n"
-    f"open({str(notes)!r}, 'a').write(f'{{value!r}}\\n')\n"
-    f"subprocess.run([{cavput!r}, f'-list={pv}={{value!r}}', '-pendIoTime=3'], check=True)\n")
-  return f"-varScript={sys.executable} {script}", notes
+  notes = tmp_path / "set.txt"
+  setter = _optimizer_script("move", str(notes), str(_executable("cavput")), ioc.pv("move"))
+  return f"-varScript={setter}", notes
 
 
 def test_optimizer_returns_values_with_the_script(ioc, tmp_path):
